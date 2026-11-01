@@ -9,7 +9,7 @@
 
 import { create } from 'zustand';
 import type { Dataset, DatasetRow, Filter } from '@/dataset/types';
-import { applyFilters } from '@/dataset/types';
+import { applyFilters, essentialColumns } from '@/dataset/types';
 import { loadDataset } from '@/dataset/load';
 import { platform, type DatasetScan } from '@/platform/bridge';
 import { emptyPanel, findSlot, newId, type Cell, type CellContent, type ChartSpec, type Panel, type StructureCellSpec } from '@/panels/types';
@@ -39,6 +39,10 @@ export interface DataState {
     cellRows: Record<string, string>;
     /** The 3D cell the next clicked design opens in: the last one the user picked. */
     structureTarget: string | null;
+    /** Filters the user added to the short list in the sidebar, by column key. */
+    extraFilters: string[];
+    /** Filter blocks of the sidebar (by tool): collapsed, or showing all their metrics. */
+    filterBlocks: Record<string, { closed?: boolean; all?: boolean }>;
     /** What a click in each 3D cell does — browsing state, not part of the figure. */
     cellPointer: Record<string, 'select' | 'explore'>;
 
@@ -46,6 +50,8 @@ export interface DataState {
     activePanelId: string | null;
     /** Cell being edited in the inspector. */
     activeCellId: string | null;
+    /** Designs marked as chosen while reviewing, in the order they were picked. */
+    chosen: string[];
     /** Table drawer under the panel. */
     tableOpen: boolean;
     tableHeight: number;
@@ -68,9 +74,12 @@ export const useData = create<DataState>(() => ({
     cellRows: {},
     structureTarget: null,
     cellPointer: {},
+    extraFilters: [],
+    filterBlocks: {},
     panels: [],
     activePanelId: null,
     activeCellId: null,
+    chosen: [],
     tableOpen: true,
     tableHeight: 240,
     tableSort: null,
@@ -81,10 +90,62 @@ export const useData = create<DataState>(() => ({
 // Derived
 // ---------------------------------------------------------------------------
 
-/** Rows after the global filters — what every chart draws. */
+/** Rows after the global filters and the active panel's scope — what every chart draws. */
 export function filteredRows(state: DataState = useData.getState()): DatasetRow[] {
     if (!state.dataset) return [];
-    return applyFilters(state.dataset.rows, state.filters, state.dataset.idKey);
+    return scopeRows(applyFilters(state.dataset.rows, state.filters, state.dataset.idKey), state);
+}
+
+/** A "chosen" panel narrows everything shown to the chosen designs. */
+export function scopeRows(rows: DatasetRow[], state: DataState = useData.getState()): DatasetRow[] {
+    const panel = state.panels.find((p) => p.id === state.activePanelId);
+    if (panel?.scope !== 'chosen') return rows;
+    const chosen = new Set(state.chosen);
+    return rows.filter((r) => chosen.has(r.id));
+}
+
+/** The design the star in the top bar acts on: the one a design panel is about, else the single selected one. */
+export function currentDesign(s: DataState = useData.getState()): string | null {
+    const panel = s.panels.find((p) => p.id === s.activePanelId);
+    for (const c of panel?.cells ?? []) if (c.content.kind === 'chart' && c.content.chart.type === 'profile' && c.content.chart.rowId) return c.content.chart.rowId;
+    return s.selection.size === 1 ? s.selection.values().next().value! : null;
+}
+
+export function setBlockUi(id: string, patch: { closed?: boolean; all?: boolean }): void {
+    useData.setState((s) => ({ filterBlocks: { ...s.filterBlocks, [id]: { ...s.filterBlocks[id], ...patch } } }));
+}
+
+export function toggleChosen(id: string): void {
+    useData.setState((s) => ({ chosen: s.chosen.includes(id) ? s.chosen.filter((x) => x !== id) : [...s.chosen, id] }));
+}
+
+/**
+ * The chosen designs as a panel of their own: the same comparison by protocol, with the
+ * points on (there are few) and parallel coordinates for the overall shape of the set.
+ * Reopening it returns to the existing one.
+ */
+export function openChosenPanel(): void {
+    const { dataset, panels, chosen } = useData.getState();
+    if (!dataset) return;
+    if (chosen.length === 0) return toast('Nenhum design escolhido ainda: marque-os com a estrela.', 'info');
+    const existing = panels.find((p) => p.scope === 'chosen');
+    if (existing) return selectPanel(existing.id);
+    const panel = dataset.groupKey ? comparisonPanel(dataset, dataset.groupKey) : starterPanel(dataset);
+    panel.title = 'Escolhidos';
+    panel.scope = 'chosen';
+    panel.theme = activePanel()?.theme ?? panel.theme;
+    const metrics = essentialColumns(dataset, 10)
+        .filter((c) => c.kind === 'number')
+        .map((c) => c.key);
+    panel.cells = panel.cells.map((c) => {
+        if (c.content.kind !== 'chart') return c;
+        const chart = c.content.chart;
+        if (chart.type === 'violin') return { ...c, content: { kind: 'chart', chart: { ...chart, showPoints: true } } };
+        // The histogram of the comparison gives way to the profile of the whole set.
+        if (chart.type === 'histogram') return { ...c, content: { kind: 'chart', chart: { type: 'parallel', title: 'Métricas principais', columns: metrics.slice(0, 6), color: dataset.groupKey ?? undefined, showLegend: true } as ChartSpec } };
+        return c;
+    });
+    useData.setState((s) => ({ panels: [...s.panels, panel], activePanelId: panel.id, activeCellId: null }));
 }
 
 export function activePanel(state: DataState = useData.getState()): Panel | null {
@@ -112,10 +173,10 @@ export async function openDatasetFolder(): Promise<void> {
 }
 
 /** Opens a folder already known (drag and drop, or the structure mode's folder). */
-export async function openDatasetPath(folder: string): Promise<void> {
+export async function openDatasetPath(folder: string, tablePath?: string): Promise<void> {
     const scan = await platform.scanDataset(folder);
     if (!scan.folder) return;
-    await adoptScan(scan);
+    await adoptScan(scan, tablePath);
 }
 
 async function adoptScan(scan: DatasetScan, tablePath?: string): Promise<void> {
@@ -134,6 +195,8 @@ async function adoptScan(scan: DatasetScan, tablePath?: string): Promise<void> {
             focused: dataset.rows[0]?.id ?? null,
             cellRows: {},
             structureTarget: null,
+            extraFilters: [],
+            chosen: [],
             panels: [panel],
             activePanelId: panel.id,
             activeCellId: panel.cells[0]?.id ?? null,
@@ -182,7 +245,62 @@ function pick(dataset: Dataset, ...patterns: RegExp[]): string | undefined {
  * third by arm, and the design itself in 3D. It is a starting point to edit, not a
  * fixed report.
  */
+/**
+ * The opening figure for a folder of groups (protocols): every chart splits by the
+ * group column in the same colours, so the three read as one comparison — headline
+ * metrics against each other, then each metric's distribution per group.
+ */
+function comparisonPanel(dataset: Dataset, groupKey: string): Panel {
+    const panel = emptyPanel('Comparação entre protocolos');
+    panel.cols = 3;
+    panel.rows = 2;
+    const numeric = interestingNumeric(dataset, 8);
+    const used = new Set<string>();
+    const take = (...patterns: RegExp[]) => {
+        for (const p of patterns) {
+            const hit = dataset.columns.find((c) => c.kind === 'number' && !used.has(c.key) && c.missing < 0.5 && p.test(c.key));
+            if (hit) {
+                used.add(hit.key);
+                return hit.key;
+            }
+        }
+        const rest = numeric.find((k) => !used.has(k));
+        if (rest) used.add(rest);
+        return rest;
+    };
+    const y = take(/i_?ptm/i, /score/i, /plddt/i);
+    const x = take(/^dG_separated$/i, /dG(?!_dSASA)/i, /area|dSASA/i);
+    const score = take(/score/i, /plddt/i);
+    const norm = take(/dG_dSASA/i, /pae/i);
+    const pae = take(/pae/i, /rmsd/i);
+    const label = (key: string | undefined) => dataset.columns.find((c) => c.key === key)?.label ?? key ?? '';
+    const groupLabel = label(groupKey);
+
+    const chart = (cx: number, cy: number, spec: Partial<ChartSpec> & { type: ChartSpec['type'] }): Cell => ({
+        id: newId('cell'),
+        x: cx,
+        y: cy,
+        w: 1,
+        h: 1,
+        content: { kind: 'chart', chart: { title: '', showLegend: true, ...spec } as ChartSpec },
+    });
+    const violin = (cx: number, cy: number, key: string | undefined): Cell | null =>
+        key ? chart(cx, cy, { type: 'violin', title: `${label(key)} por ${groupLabel}`, x: groupKey, y: key, showPoints: dataset.rows.length <= 1500 ? true : undefined, showBox: true }) : null;
+
+    const cells: (Cell | null)[] = [
+        x && y ? chart(0, 0, { type: 'scatter', title: `${label(y)} × ${label(x)}`, x, y, color: groupKey, showStats: true, trend: false, labelTop: 0 }) : null,
+        violin(1, 0, y),
+        violin(2, 0, score),
+        violin(0, 1, norm),
+        pae ? chart(1, 1, { type: 'histogram', title: `${label(pae)} por ${groupLabel}`, x: pae, group: groupKey }) : null,
+        { id: newId('cell'), x: 2, y: 1, w: 1, h: 1, content: { kind: 'structure', structure: { ...DEFAULT_STRUCTURE_CELL, title: 'Design selecionado', look: 'soft' } } },
+    ];
+    panel.cells = cells.filter((c): c is Cell => c !== null);
+    return panel;
+}
+
 export function starterPanel(dataset: Dataset): Panel {
+    if (dataset.groupKey) return comparisonPanel(dataset, dataset.groupKey);
     const panel = emptyPanel('Visão geral');
     panel.cols = 2;
     panel.rows = 2;
@@ -352,6 +470,21 @@ export function addFilter(filter: Filter): void {
     useData.setState((s) => ({ filters: [...s.filters.filter((f) => !(f.kind === filter.kind && 'key' in f && 'key' in filter && f.key === filter.key)), filter] }));
 }
 
+/**
+ * A histogram bar clicked: keep only the designs in that bin. With `extend` the current
+ * range on that metric grows to cover the bar, so neighbouring bars add up.
+ */
+export function filterToBin(key: string, lo: number, hi: number, extend: boolean): void {
+    const current = useData.getState().filters.find((f): f is Extract<Filter, { kind: 'range' }> => f.kind === 'range' && f.key === key);
+    // The bar that already is the whole filter: clicking it again takes the filter off.
+    if (!extend && current && current.min === lo && current.max === hi) {
+        useData.setState((s) => ({ filters: s.filters.filter((f) => f !== current) }));
+        return;
+    }
+    const range = extend && current ? { min: Math.min(current.min, lo), max: Math.max(current.max, hi) } : { min: lo, max: hi };
+    addFilter({ kind: 'range', key, ...range });
+}
+
 export function removeFilter(index: number): void {
     useData.setState((s) => ({ filters: s.filters.filter((_, i) => i !== index) }));
 }
@@ -389,6 +522,62 @@ export function addPanel(): void {
     const panel = emptyPanel(`Painel ${useData.getState().panels.length + 1}`);
     if (dataset) panel.theme = activePanel()?.theme ?? 'dark';
     useData.setState((s) => ({ panels: [...s.panels, panel], activePanelId: panel.id, activeCellId: null }));
+}
+
+/**
+ * A panel for one design: its structure large, pinned to the design, beside its profile
+ * against the protocols' means. The metrics start from the essential ones and are
+ * changed in the chart's menu like any other chart.
+ */
+export function openDesignPanel(rowId: string): void {
+    const { dataset, panels } = useData.getState();
+    const row = dataset?.rows.find((r) => r.id === rowId);
+    if (!dataset || !row) return;
+    const existing = panels.find((p) => p.cells.some((c) => c.content.kind === 'chart' && c.content.chart.type === 'profile' && c.content.chart.rowId === rowId));
+    if (existing) return selectPanel(existing.id);
+    const panel = emptyPanel(row.id);
+    panel.theme = activePanel()?.theme ?? 'dark';
+    panel.cols = 2;
+    panel.rows = 2;
+    const metrics = essentialColumns(dataset, 10)
+        .filter((c) => c.kind === 'number')
+        .map((c) => c.key);
+    panel.cells = [
+        {
+            id: newId('cell'),
+            x: 0,
+            y: 0,
+            w: 1,
+            h: 2,
+            content: {
+                kind: 'structure',
+                structure: { ...DEFAULT_STRUCTURE_CELL, title: '', source: row.structurePath ? { kind: 'row', rowId } : { kind: 'selected' }, look: panel.theme === 'dark' ? 'soft' : 'white-figure', interface: true },
+            },
+        },
+        {
+            id: newId('cell'),
+            x: 1,
+            y: 0,
+            w: 1,
+            h: 2,
+            content: { kind: 'chart', chart: { type: 'profile', title: 'Perfil do design', rowId, columns: metrics, group: dataset.groupKey ?? undefined, showLegend: true } as ChartSpec },
+        },
+    ];
+    useData.setState((s) => ({ panels: [...s.panels, panel], activePanelId: panel.id, activeCellId: panel.cells[1]!.id }));
+}
+
+/** The protocol shown, or null for all: a one-value filter on the group column. */
+export function groupView(s: DataState = useData.getState()): string | null {
+    const key = s.dataset?.groupKey;
+    const f = key ? s.filters.find((x) => x.kind === 'categories' && x.key === key) : undefined;
+    return f && f.kind === 'categories' && f.values.length === 1 ? f.values[0]! : null;
+}
+
+export function setGroupView(value: string | null): void {
+    const key = useData.getState().dataset?.groupKey;
+    if (!key) return;
+    if (value === null) useData.setState((s) => ({ filters: s.filters.filter((f) => !(f.kind === 'categories' && f.key === key)) }));
+    else addFilter({ kind: 'categories', key, values: [value] });
 }
 
 export function duplicatePanel(): void {

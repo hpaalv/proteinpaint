@@ -42,10 +42,17 @@ export interface ChartContext {
     theme: ChartTheme;
     /** Scales every font size — small cells need smaller type. */
     fontScale: number;
+    /** The panel's base font sizes. */
+    fonts?: Partial<typeof DEFAULT_FONTS>;
     /** Hides legends and axis names in a very small cell. */
     compact: boolean;
     /** The panel letters the cell's top-left corner, so the title starts further right. */
     lettered?: boolean;
+    /**
+     * Histogram only: the range filter on its own metric. `rows` then ignore it, so every
+     * bin stays on screen (bins outside dimmed) and neighbours can still be clicked.
+     */
+    ownRange?: { min: number; max: number };
 }
 
 export interface BuiltChart {
@@ -72,6 +79,10 @@ const fmt = (v: number, digits = 3): string => {
 // Shared styling
 // ---------------------------------------------------------------------------
 
+/** Base font sizes (px at full cell size), set per panel; read while one chart is built. */
+export const DEFAULT_FONTS = { title: 13, axis: 11, tick: 10.5, legend: 11 };
+let F = DEFAULT_FONTS;
+
 function textStyle(t: ChartTheme, size: number, muted = false) {
     return { fontFamily: FONT, fontSize: size, color: muted ? t.textMuted : t.text };
 }
@@ -81,11 +92,11 @@ function axis(t: ChartTheme, s: number, name: string | undefined, options: { gri
         name: name || undefined,
         nameLocation: 'middle' as const,
         // Rotated category labels need the axis name pushed further out or they collide.
-        nameGap: (options.rotated ? 62 : 30) * s,
-        nameTextStyle: { ...textStyle(t, 11 * s, true), fontWeight: 500 as const },
+        nameGap: ((options.rotated ? 62 : 30) + (F.tick - 10.5) * 1.6) * s,
+        nameTextStyle: { ...textStyle(t, F.axis * s, true), fontWeight: 500 as const },
         axisLine: { show: true, lineStyle: { color: t.axis, width: 1 } },
         axisTick: { show: !options.category, lineStyle: { color: t.axis }, length: 4 * s },
-        axisLabel: { ...textStyle(t, 10.5 * s, true), hideOverlap: true, margin: 7 * s },
+        axisLabel: { ...textStyle(t, F.tick * s, true), hideOverlap: true, margin: 7 * s },
         splitLine: { show: options.grid !== false, lineStyle: { color: t.grid, width: 1 } },
         axisPointer: { show: false },
     };
@@ -111,11 +122,14 @@ function legend(t: ChartTheme, s: number, show: boolean, data?: string[]) {
         type: 'scroll' as const,
         top: 2 * s,
         right: 4 * s,
+        // Shares the top row with the title (left): a long legend pages instead of
+        // running over it.
+        width: '55%',
         itemWidth: 10 * s,
         itemHeight: 10 * s,
         itemGap: 10 * s,
         icon: 'roundRect',
-        textStyle: textStyle(t, 11 * s, true),
+        textStyle: textStyle(t, F.legend * s, true),
         pageTextStyle: textStyle(t, 10 * s, true),
         pageIconColor: t.textMuted,
         pageIconInactiveColor: t.axis,
@@ -131,7 +145,7 @@ function titleBlock(spec: ChartSpec, t: ChartTheme, s: number, lettered = false)
         subtext: spec.subtitle || undefined,
         left: lettered ? 20 * s : 0,
         top: 0,
-        textStyle: { ...textStyle(t, 13 * s), fontWeight: 600 as const },
+        textStyle: { ...textStyle(t, F.title * s), fontWeight: 600 as const },
         subtextStyle: textStyle(t, 11 * s, true),
     };
 }
@@ -143,7 +157,8 @@ function gridFor(spec: ChartSpec, s: number, extra: { left?: number; right?: num
         right: extra.right ?? 14,
         top: (extra.top ?? 8) + (hasTitle ? 26 * s : 0) + (spec.showLegend === false ? 0 : 14 * s),
         bottom: extra.bottom ?? 8,
-        containLabel: true,
+        // ECharts 6: keep labels and axis names inside the cell (containLabel kept the names out).
+        outerBoundsMode: 'same' as const, outerBoundsContain: 'all' as const,
     };
 }
 
@@ -172,9 +187,14 @@ function itemOpacity(ctx: ChartContext, rowId: string, base: number): number {
     return ctx.selection.has(rowId) ? 1 : base * 0.18;
 }
 
-/** Rows grouped by a categorical column, in a stable order. */
-function groupRows(rows: DatasetRow[], key: string | undefined, dataset: Dataset): { name: string; rows: DatasetRow[] }[] {
-    if (!key) return [{ name: '', rows }];
+/**
+ * Rows grouped by a categorical column, in a stable order. `slot` is the category's
+ * position in the whole column, not among the groups present: it picks the colour, so a
+ * protocol keeps its colour in every chart even where filters or missing values leave
+ * other protocols out.
+ */
+function groupRows(rows: DatasetRow[], key: string | undefined, dataset: Dataset): { name: string; rows: DatasetRow[]; slot: number }[] {
+    if (!key) return [{ name: '', rows, slot: 0 }];
     const col = column(dataset, key);
     const map = new Map<string, DatasetRow[]>();
     for (const r of rows) {
@@ -184,8 +204,9 @@ function groupRows(rows: DatasetRow[], key: string | undefined, dataset: Dataset
         else map.set(v, [r]);
     }
     const order = col?.categories ?? [...map.keys()].sort();
-    const out = order.filter((c) => map.has(c)).map((name) => ({ name, rows: map.get(name)! }));
-    for (const [name, rs] of map) if (!order.includes(name)) out.push({ name, rows: rs });
+    const out = order.flatMap((name, slot) => (map.has(name) ? [{ name, rows: map.get(name)!, slot }] : []));
+    let extra = order.length;
+    for (const [name, rs] of map) if (!order.includes(name)) out.push({ name, rows: rs, slot: extra++ });
     return out;
 }
 
@@ -319,11 +340,13 @@ function buildScatter(spec: ChartSpec, ctx: ChartContext): BuiltChart {
             animationDuration: 320,
         });
     } else {
-        groups.forEach((g, i) => {
-            const color = seriesColor(spec.palette ?? DEFAULT_CHART.palette, i);
+        groups.forEach((g) => {
+            const color = seriesColor(spec.palette ?? DEFAULT_CHART.palette, g.slot);
             series.push({
                 type: 'scatter',
                 name: g.name || labelOf(dataset, yKey),
+                // Series colour too, so the legend swatch matches the points.
+                itemStyle: { color },
                 data: g.rows.map((r) => byId.get(r.id)).filter((p): p is Point => Boolean(p)).map((p) => mkItem(p, color)),
                 emphasis: { scale: 1.25, focus: 'none' },
                 animationDuration: 320,
@@ -366,8 +389,8 @@ function buildScatter(spec: ChartSpec, ctx: ChartContext): BuiltChart {
                 },
             },
             legend: { ...legend(t, s, spec.showLegend !== false && !ctx.compact && groups.length > 1 && !numericColor) },
-            xAxis: { type: spec.xLog ? 'log' : 'value', scale: true, ...axis(t, s, ctx.compact ? undefined : (spec.xLabel ?? labelOf(dataset, xKey)), { grid: spec.showGrid !== false }), ...rangeOf(spec.xRange) },
-            yAxis: { type: spec.yLog ? 'log' : 'value', scale: true, ...axis(t, s, ctx.compact ? undefined : (spec.yLabel ?? labelOf(dataset, yKey)), { grid: spec.showGrid !== false }), ...rangeOf(spec.yRange) },
+            xAxis: { type: spec.xLog ? 'log' : 'value', scale: true, ...axis(t, s, spec.xLabel || (ctx.compact ? undefined : labelOf(dataset, xKey)), { grid: spec.showGrid !== false }), ...rangeOf(spec.xRange) },
+            yAxis: { type: spec.yLog ? 'log' : 'value', scale: true, ...axis(t, s, spec.yLabel || (ctx.compact ? undefined : labelOf(dataset, yKey)), { grid: spec.showGrid !== false }), ...rangeOf(spec.yRange) },
             ...(numericColor && colorCol?.range
                 ? {
                       visualMap: {
@@ -434,13 +457,19 @@ function buildHistogram(spec: ChartSpec, ctx: ChartContext): BuiltChart {
     const series = groups.map((g, i) => {
         const values = finite(g.rows.map((r) => numberOf(r, key)));
         const h = histogram(values, bins, domain);
-        const color = seriesColor(spec.palette ?? DEFAULT_CHART.palette, i);
+        const color = seriesColor(spec.palette ?? DEFAULT_CHART.palette, g.slot);
         return {
             type: 'bar' as const,
             name: g.name || 'designs',
-            data: h.centers.map((c, j) => [c, h.counts[j]!]),
-            barWidth: `${Math.max(40, 92 / Math.max(1, groups.length))}%`,
-            barGap: groups.length > 1 ? '-60%' : undefined,
+            // `bin` carries the edges, so a click filters to exactly what the bar counts.
+            data: h.centers.map((c, j) => {
+                const out = ctx.ownRange && (c < ctx.ownRange.min || c > ctx.ownRange.max);
+                return { value: [c, h.counts[j]!], bin: [h.edges[j]!, h.edges[j + 1]!], ...(out ? { itemStyle: { opacity: 0.18 } } : {}) };
+            }),
+            // Every series spans its bins exactly and overlaps the others (translucent):
+            // side-by-side bars shifted each group off the bin it counts.
+            barWidth: '96%',
+            barGap: '-100%',
             itemStyle: { color: alpha(color, groups.length > 1 ? 0.62 : 0.88), borderColor: color, borderWidth: groups.length > 1 ? 1 : 0, borderRadius: [3, 3, 0, 0] },
             emphasis: { itemStyle: { color } },
             markLine: i === 0 ? referenceLines(spec, t, s) : undefined,
@@ -459,12 +488,13 @@ function buildHistogram(spec: ChartSpec, ctx: ChartContext): BuiltChart {
                 axisPointer: { type: 'shadow', shadowStyle: { color: alpha(t.textMuted, 0.08) } },
                 formatter: (ps: { seriesName: string; value: [number, number]; color: string }[]) => {
                     const head = `<div style="font-weight:600;margin-bottom:3px">${labelOf(dataset, key)} ≈ ${fmt(ps[0]?.value[0] ?? 0)}</div>`;
-                    return head + ps.map((p) => `<div style="display:flex;gap:10px;justify-content:space-between"><span style="color:${p.color}">${p.seriesName}</span><span style="font-family:${MONO}">${p.value[1]}</span></div>`).join('');
+                    const hint = `<div style="margin-top:4px;color:${t.textMuted};font-size:${10 * s}px">clique: filtrar · shift+clique: estender</div>`;
+                    return head + ps.map((p) => `<div style="display:flex;gap:10px;justify-content:space-between"><span style="color:${p.color}">${p.seriesName}</span><span style="font-family:${MONO}">${p.value[1]}</span></div>`).join('') + (ctx.compact ? '' : hint);
                 },
             },
             legend: legend(t, s, spec.showLegend !== false && !ctx.compact && groups.length > 1),
-            xAxis: { type: 'value', scale: true, ...axis(t, s, ctx.compact ? undefined : (spec.xLabel ?? labelOf(dataset, key)), { grid: false }), ...rangeOf(spec.xRange) },
-            yAxis: { type: 'value', ...axis(t, s, ctx.compact ? undefined : (spec.yLabel ?? 'designs'), { grid: spec.showGrid !== false }), ...rangeOf(spec.yRange) },
+            xAxis: { type: 'value', scale: true, ...axis(t, s, spec.xLabel || (ctx.compact ? undefined : labelOf(dataset, key)), { grid: false }), ...rangeOf(spec.xRange) },
+            yAxis: { type: 'value', ...axis(t, s, spec.yLabel || (ctx.compact ? undefined : 'designs'), { grid: spec.showGrid !== false }), ...rangeOf(spec.yRange) },
             series: series as EChartsOption['series'],
         } as unknown as EChartsOption,
     };
@@ -476,6 +506,7 @@ function buildHistogram(spec: ChartSpec, ctx: ChartContext): BuiltChart {
 
 interface GroupStats {
     name: string;
+    slot: number;
     rows: DatasetRow[];
     values: number[];
     q: ReturnType<typeof quartiles>;
@@ -487,10 +518,13 @@ function groupStats(spec: ChartSpec, ctx: ChartContext): GroupStats[] {
     return groupRows(ctx.rows, spec.x, ctx.dataset)
         .map((g) => {
             const values = finite(g.rows.map((r) => numberOf(r, yKey)));
-            return { name: g.name || labelOf(ctx.dataset, yKey), rows: g.rows, values, q: quartiles(values), density: kde(values) };
+            return { name: g.name || labelOf(ctx.dataset, yKey), slot: g.slot, rows: g.rows, values, q: quartiles(values), density: kde(values) };
         })
         .filter((g) => g.values.length > 0);
 }
+
+/** Above this many designs a violin/box draws no points unless asked to. */
+export const POINTS_LIMIT = 1500;
 
 function buildDistribution(spec: ChartSpec, ctx: ChartContext, violin: boolean): BuiltChart {
     const { dataset, theme: t } = ctx;
@@ -499,7 +533,9 @@ function buildDistribution(spec: ChartSpec, ctx: ChartContext, violin: boolean):
     if (groups.length === 0) return { option: {}, empty: 'Sem valores para distribuir.' };
     const yKey = spec.y!;
     const palette = spec.palette ?? DEFAULT_CHART.palette;
-    const showPoints = spec.showPoints ?? !violin;
+    // Thousands of points turn a swarm into a solid wall: off by default past that.
+    const crowded = ctx.rows.length > POINTS_LIMIT;
+    const showPoints = spec.showPoints ?? (!violin && !crowded);
     const showBox = spec.showBox ?? true;
 
     const all = groups.flatMap((g) => g.values);
@@ -529,7 +565,7 @@ function buildDistribution(spec: ChartSpec, ctx: ChartContext, violin: boolean):
                     right.push([cx! + d, cy!]);
                     left.push([cx! - d, cy!]);
                 }
-                const color = seriesColor(palette, params.dataIndex);
+                const color = seriesColor(palette, groups[params.dataIndex]?.slot ?? params.dataIndex);
                 return {
                     type: 'polygon',
                     shape: { points: [...right, ...left.reverse()] },
@@ -551,7 +587,7 @@ function buildDistribution(spec: ChartSpec, ctx: ChartContext, violin: boolean):
                 const g = groups[params.dataIndex];
                 if (!g?.q) return { type: 'group', children: [] };
                 const slot = api.size([1, 0])[0] ?? 40;
-                const color = seriesColor(palette, params.dataIndex);
+                const color = seriesColor(palette, groups[params.dataIndex]?.slot ?? params.dataIndex);
                 const [cx] = api.coord([params.dataIndex, 0]);
                 const y = (v: number) => api.coord([params.dataIndex, v])[1]!;
                 const boxW = violin ? slot * 0.1 : slot * 0.34;
@@ -576,7 +612,7 @@ function buildDistribution(spec: ChartSpec, ctx: ChartContext, violin: boolean):
 
     if (showPoints) {
         groups.forEach((g, i) => {
-            const color = seriesColor(palette, i);
+            const color = seriesColor(palette, g.slot);
             const span = 0.3;
             const offs = swarmOffsets(g.values, span, Math.max(0.012, (hi - lo) / 90));
             const rows = g.rows.filter((r) => numberOf(r, yKey) !== null);
@@ -597,6 +633,27 @@ function buildDistribution(spec: ChartSpec, ctx: ChartContext, violin: boolean):
                 })),
                 emphasis: { scale: 1.6 },
                 animationDuration: 320,
+            });
+        });
+    } else {
+        // The y scale comes from series data, and without points that is only the medians:
+        // two invisible points at the extremes of the density keep the whole shape in view.
+        const ends = groups.flatMap((g) => (g.density ? [g.density.grid[0]!, g.density.grid[g.density.grid.length - 1]!] : g.values));
+        series.push({ type: 'scatter', silent: true, symbolSize: 0, tooltip: { show: false }, data: [[0, Math.min(lo, ...ends)], [0, Math.max(hi, ...ends)]] });
+    }
+    if (!showPoints && ctx.selection.size > 0 && ctx.selection.size <= 200) {
+        // No points drawn, but the designs clicked elsewhere still show where they fall.
+        groups.forEach((g, i) => {
+            const picked = g.rows.filter((r) => ctx.selection.has(r.id) && numberOf(r, yKey) !== null);
+            if (picked.length === 0) return;
+            series.push({
+                type: 'scatter',
+                name: g.name,
+                z: 5,
+                symbol: 'diamond',
+                symbolSize: (spec.markerSize ?? DEFAULT_CHART.markerSize) * 1.3,
+                data: picked.map((r) => ({ value: [i, numberOf(r, yKey)!], rowId: r.id })),
+                itemStyle: { color: t.text, borderColor: seriesColor(palette, g.slot), borderWidth: 2 },
             });
         });
     }
@@ -625,10 +682,12 @@ function buildDistribution(spec: ChartSpec, ctx: ChartContext, violin: boolean):
                 type: 'value',
                 min: -0.5,
                 max: groups.length - 0.5,
-                interval: 1,
-                ...axis(t, s, ctx.compact ? undefined : (spec.xLabel ?? labelOf(dataset, spec.x)), { grid: false, category: true, rotated: rotateX }),
+                ...axis(t, s, spec.xLabel || (ctx.compact ? undefined : labelOf(dataset, spec.x)), { grid: false, category: true, rotated: rotateX }),
                 axisLabel: {
                     ...textStyle(t, 10.5 * s, true),
+                    // Groups sit at 0, 1, 2…; ticks generated from min (-0.5) would put each
+                    // name half a group to the left, so the labels are pinned to the centres.
+                    customValues: groups.map((_, i) => i),
                     margin: 9 * s,
                     hideOverlap: true,
                     formatter: (v: number) => groups[Math.round(v)]?.name ?? '',
@@ -642,7 +701,7 @@ function buildDistribution(spec: ChartSpec, ctx: ChartContext, violin: boolean):
                 // Padding as a percentage keeps round tick values (a raw min of
                 // 0.68399999 is what an explicit min produces).
                 boundaryGap: ['7%', '7%'],
-                ...axis(t, s, ctx.compact ? undefined : (spec.yLabel ?? labelOf(dataset, yKey)), { grid: spec.showGrid !== false }),
+                ...axis(t, s, spec.yLabel || (ctx.compact ? undefined : labelOf(dataset, yKey)), { grid: spec.showGrid !== false }),
                 ...rangeOf(spec.yRange),
             },
             series: series as EChartsOption['series'],
@@ -662,6 +721,7 @@ function buildBar(spec: ChartSpec, ctx: ChartContext): BuiltChart {
     const groups = groupRows(ctx.rows, spec.x, dataset).map((g) => ({
         name: g.name || '—',
         rows: g.rows,
+        slot: g.slot,
         value: yKey ? aggregateOf(finite(g.rows.map((r) => numberOf(r, yKey))), how) : g.rows.length,
     }));
     const usable = groups.filter((g) => Number.isFinite(g.value));
@@ -696,16 +756,16 @@ function buildBar(spec: ChartSpec, ctx: ChartContext): BuiltChart {
             xAxis: {
                 type: 'category',
                 data: limited.map((g) => g.name),
-                ...axis(t, s, ctx.compact ? undefined : spec.xLabel ?? labelOf(dataset, spec.x), { grid: false, category: true, rotated: rotateBarX }),
+                ...axis(t, s, spec.xLabel || (ctx.compact ? undefined : labelOf(dataset, spec.x)), { grid: false, category: true, rotated: rotateBarX }),
                 axisLabel: { ...textStyle(t, 10.5 * s, true), hideOverlap: true, margin: 8 * s, rotate: rotateBarX ? 38 : 0, interval: 0 },
             },
-            yAxis: { type: 'value', ...axis(t, s, ctx.compact ? undefined : (spec.yLabel ?? valueLabel), { grid: spec.showGrid !== false }), ...rangeOf(spec.yRange) },
+            yAxis: { type: 'value', ...axis(t, s, spec.yLabel || (ctx.compact ? undefined : valueLabel), { grid: spec.showGrid !== false }), ...rangeOf(spec.yRange) },
             series: [
                 {
                     type: 'bar',
-                    data: limited.map((g, i) => ({
+                    data: limited.map((g) => ({
                         value: g.value,
-                        itemStyle: { color: seriesColor(palette, spec.x ? i : 0), borderRadius: [4, 4, 0, 0], opacity: 0.92 },
+                        itemStyle: { color: seriesColor(palette, spec.x ? g.slot : 0), borderRadius: [4, 4, 0, 0], opacity: 0.92 },
                     })),
                     barMaxWidth: 48,
                     label: {
@@ -730,7 +790,8 @@ function buildStacked(spec: ChartSpec, ctx: ChartContext): BuiltChart {
     const xGroups = groupRows(ctx.rows, spec.x, dataset);
     const stackKey = spec.group;
     if (!stackKey) return { option: {}, empty: 'Escolha a coluna que empilha as barras.' };
-    const stacks = groupRows(ctx.rows, stackKey, dataset).map((g) => g.name);
+    const stackGroups = groupRows(ctx.rows, stackKey, dataset);
+    const stacks = stackGroups.map((g) => g.name);
     if (xGroups.length === 0) return { option: {}, empty: 'Nada para empilhar.' };
     const normalize = spec.normalize ?? true;
     const palette = spec.palette ?? DEFAULT_CHART.palette;
@@ -771,13 +832,13 @@ function buildStacked(spec: ChartSpec, ctx: ChartContext): BuiltChart {
             xAxis: {
                 type: 'category',
                 data: counts.map((c) => c.name),
-                ...axis(t, s, ctx.compact ? undefined : spec.xLabel ?? labelOf(dataset, spec.x), { grid: false, category: true, rotated: counts.length > 4 }),
+                ...axis(t, s, spec.xLabel || (ctx.compact ? undefined : labelOf(dataset, spec.x)), { grid: false, category: true, rotated: counts.length > 4 }),
                 axisLabel: { ...textStyle(t, 10.5 * s, true), hideOverlap: true, margin: 8 * s, rotate: counts.length > 4 ? 38 : 0, interval: 0 },
             },
             yAxis: {
                 type: 'value',
                 max: normalize ? 100 : undefined,
-                ...axis(t, s, ctx.compact ? undefined : (spec.yLabel ?? (normalize ? 'designs (%)' : 'designs')), { grid: spec.showGrid !== false }),
+                ...axis(t, s, spec.yLabel || (ctx.compact ? undefined : (normalize ? 'designs (%)' : 'designs')), { grid: spec.showGrid !== false }),
                 axisLabel: { ...textStyle(t, 10.5 * s, true), formatter: normalize ? '{value}%' : '{value}' },
             },
             series: stacks.map((name, i) => ({
@@ -786,7 +847,7 @@ function buildStacked(spec: ChartSpec, ctx: ChartContext): BuiltChart {
                 stack: 'total',
                 barMaxWidth: 54,
                 data: counts.map((c) => c.fraction(name)),
-                itemStyle: { color: seriesColor(palette, i), borderColor: t.background, borderWidth: 1 },
+                itemStyle: { color: seriesColor(palette, stackGroups[i]!.slot), borderColor: t.background, borderWidth: 1 },
                 label: {
                     // Inside labels only while the bars are wide enough to hold them:
                     // ECharts' hideOverlap does not apply to labels inside bars.
@@ -823,7 +884,7 @@ function buildLine(spec: ChartSpec, ctx: ChartContext): BuiltChart {
     const categories = numericX ? [] : [...new Set(ctx.rows.map((r) => stringOf(r, xKey)).filter(Boolean))].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
 
     groups.forEach((g, i) => {
-        const color = seriesColor(palette, i);
+        const color = seriesColor(palette, g.slot);
         // One point per distinct x: repeated x values are aggregated, which is what
         // makes a "metric vs cutoff" curve out of a long table.
         const byX = new Map<string | number, number[]>();
@@ -917,10 +978,10 @@ function buildLine(spec: ChartSpec, ctx: ChartContext): BuiltChart {
             xAxis: {
                 type: numericX ? 'value' : 'category',
                 ...(numericX ? { scale: true } : { data: categories }),
-                ...axis(t, s, ctx.compact ? undefined : (spec.xLabel ?? labelOf(dataset, xKey)), { grid: false, category: !numericX }),
+                ...axis(t, s, spec.xLabel || (ctx.compact ? undefined : labelOf(dataset, xKey)), { grid: false, category: !numericX }),
                 ...rangeOf(spec.xRange),
             },
-            yAxis: { type: spec.yLog ? 'log' : 'value', scale: true, ...axis(t, s, ctx.compact ? undefined : (spec.yLabel ?? labelOf(dataset, yKey)), { grid: spec.showGrid !== false }), ...rangeOf(spec.yRange) },
+            yAxis: { type: spec.yLog ? 'log' : 'value', scale: true, ...axis(t, s, spec.yLabel || (ctx.compact ? undefined : labelOf(dataset, yKey)), { grid: spec.showGrid !== false }), ...rangeOf(spec.yRange) },
             series: series as EChartsOption['series'],
         } as unknown as EChartsOption,
     };
@@ -971,7 +1032,7 @@ function buildHeatmap(spec: ChartSpec, ctx: ChartContext): BuiltChart {
         empty: null,
         option: {
             title: titleBlock(spec, t, s, ctx.lettered),
-            grid: { left: showRowLabels ? 8 : 4, right: 70 * s, top: 8 + (spec.title ? 26 * s : 0), bottom: 8, containLabel: true },
+            grid: { left: showRowLabels ? 8 : 4, right: 70 * s, top: 8 + (spec.title ? 26 * s : 0), bottom: 8, outerBoundsMode: 'same' as const, outerBoundsContain: 'all' as const },
             tooltip: {
                 ...tooltipBase(t, s),
                 trigger: 'item',
@@ -1061,7 +1122,7 @@ function buildCorrelation(spec: ChartSpec, ctx: ChartContext): BuiltChart {
         empty: null,
         option: {
             title: titleBlock(spec, t, s, ctx.lettered),
-            grid: { left: 8, right: 70 * s, top: 8 + (spec.title ? 26 * s : 0), bottom: 8, containLabel: true },
+            grid: { left: 8, right: 70 * s, top: 8 + (spec.title ? 26 * s : 0), bottom: 8, outerBoundsMode: 'same' as const, outerBoundsContain: 'all' as const },
             tooltip: {
                 ...tooltipBase(t, s),
                 trigger: 'item',
@@ -1155,10 +1216,10 @@ function buildDumbbell(spec: ChartSpec, ctx: ChartContext): BuiltChart {
             xAxis: {
                 type: 'category',
                 data: limited.map((g) => shortName(g.name)),
-                ...axis(t, s, ctx.compact ? undefined : spec.xLabel ?? labelOf(dataset, spec.x), { grid: false, category: true }),
+                ...axis(t, s, spec.xLabel || (ctx.compact ? undefined : labelOf(dataset, spec.x)), { grid: false, category: true }),
                 axisLabel: { ...textStyle(t, 10 * s, true), rotate: limited.length > 5 ? 40 : 0, hideOverlap: true, interval: 0 },
             },
-            yAxis: { type: 'value', scale: true, ...axis(t, s, ctx.compact ? undefined : (spec.yLabel ?? ''), { grid: spec.showGrid !== false }), ...rangeOf(spec.yRange) },
+            yAxis: { type: 'value', scale: true, ...axis(t, s, spec.yLabel || (ctx.compact ? undefined : ''), { grid: spec.showGrid !== false }), ...rangeOf(spec.yRange) },
             series: [
                 {
                     type: 'custom',
@@ -1206,7 +1267,7 @@ function buildParallel(spec: ChartSpec, ctx: ChartContext): BuiltChart {
 
     const colorKey = spec.color;
     const colorCol = column(dataset, colorKey);
-    const groups = colorCol && colorCol.kind !== 'number' ? groupRows(ctx.rows, colorKey, dataset) : [{ name: '', rows: ctx.rows }];
+    const groups = colorCol && colorCol.kind !== 'number' ? groupRows(ctx.rows, colorKey, dataset) : [{ name: '', rows: ctx.rows, slot: 0 }];
     const palette = spec.palette ?? DEFAULT_CHART.palette;
     const numericColor = colorCol?.kind === 'number';
 
@@ -1230,7 +1291,7 @@ function buildParallel(spec: ChartSpec, ctx: ChartContext): BuiltChart {
         lineStyle: {
             width: 1.3,
             opacity: ctx.selection.size ? 0.1 : Math.min(0.6, 14 / Math.sqrt(Math.max(1, g.rows.length))),
-            color: numericColor ? undefined : seriesColor(palette, gi),
+            color: numericColor ? undefined : seriesColor(palette, g.slot),
         },
         emphasis: { lineStyle: { width: 2.4, opacity: 1 } },
         data: g.rows.map((r) => ({
@@ -1378,12 +1439,182 @@ function buildFunnel(spec: ChartSpec, ctx: ChartContext): BuiltChart {
 // ---------------------------------------------------------------------------
 
 /** True when the spec has everything its type needs. */
+// ---------------------------------------------------------------------------
+// Design profile
+// ---------------------------------------------------------------------------
+
+interface MetricStats {
+    mean: number;
+    sd: number;
+    /** Per group: mean and the sorted values (for the design's percentile). */
+    groups: Map<string, { mean: number; sorted: number[] }>;
+}
+
+/** Over every row of the dataset, not the filtered ones: "the protocol's mean" is fixed. */
+const statsCache = new WeakMap<Dataset, Map<string, MetricStats>>();
+
+function metricStats(dataset: Dataset, key: string, groupKey: string | undefined): MetricStats {
+    let byKey = statsCache.get(dataset);
+    if (!byKey) statsCache.set(dataset, (byKey = new Map()));
+    const cacheKey = `${key}\u0000${groupKey ?? ''}`;
+    const hit = byKey.get(cacheKey);
+    if (hit) return hit;
+    const all = finite(dataset.rows.map((r) => numberOf(r, key)));
+    const mean = all.reduce((a, b) => a + b, 0) / Math.max(1, all.length);
+    const sd = Math.sqrt(all.reduce((a, b) => a + (b - mean) ** 2, 0) / Math.max(1, all.length - 1));
+    const groups = new Map<string, { mean: number; sorted: number[] }>();
+    for (const g of groupRows(dataset.rows, groupKey, dataset)) {
+        const values = finite(g.rows.map((r) => numberOf(r, key))).sort((a, b) => a - b);
+        if (values.length) groups.set(g.name, { mean: values.reduce((a, b) => a + b, 0) / values.length, sorted: values });
+    }
+    const out = { mean, sd, groups };
+    byKey.set(cacheKey, out);
+    return out;
+}
+
+/** Share of `sorted` at or below `v`, 0–100. */
+function percentileOf(sorted: number[], v: number): number {
+    let lo = 0;
+    let hi = sorted.length;
+    while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (sorted[mid]! <= v) lo = mid + 1;
+        else hi = mid;
+    }
+    return (100 * lo) / Math.max(1, sorted.length);
+}
+
+/**
+ * One design against the protocols, metric by metric. Metrics have different units, so
+ * the axis is the z-score against all designs: the design (diamond) and each protocol's
+ * mean (dots) share one scale, and the raw numbers live in the labels and tooltip.
+ */
+function buildProfile(spec: ChartSpec, ctx: ChartContext): BuiltChart {
+    const { dataset, theme: t } = ctx;
+    const s = ctx.fontScale;
+    const rowId = spec.rowId ?? ctx.selection.values().next().value;
+    const row = rowId ? dataset.rows.find((r) => r.id === rowId) : undefined;
+    if (!row) return { option: {}, empty: 'Clique num design (gráfico ou tabela) ou fixe um no menu à direita.' };
+    const groupKey = spec.group ?? dataset.groupKey ?? undefined;
+    const ownGroup = groupKey ? stringOf(row, groupKey) || '—' : '';
+    const palette = spec.palette ?? DEFAULT_CHART.palette;
+    const groupOrder = groupRows(dataset.rows, groupKey, dataset);
+    const slotOf = new Map(groupOrder.map((g) => [g.name, g.slot]));
+
+    const metrics = (spec.columns ?? [])
+        .map((key) => ({ key, label: labelOf(dataset, key), stats: metricStats(dataset, key, groupKey), value: numberOf(row, key) }))
+        .filter((m) => m.stats.sd >= 0);
+    if (metrics.length === 0) return { option: {}, empty: 'Escolha as métricas.' };
+    const z = (m: (typeof metrics)[number], v: number) => (m.stats.sd > 0 ? (v - m.stats.mean) / m.stats.sd : 0);
+
+    const tip = (i: number) => {
+        const m = metrics[i]!;
+        const line = (k: string, v: string, color?: string) =>
+            `<div style="display:flex;gap:14px;justify-content:space-between"><span style="color:${color ?? t.textMuted}">${k}</span><span style="font-family:${MONO}">${v}</span></div>`;
+        const own = m.stats.groups.get(ownGroup);
+        let html = `<div style="font-weight:600;margin-bottom:4px">${m.label}</div>`;
+        html += line('este design', m.value === null ? '—' : fmt(m.value), t.text);
+        if (own && m.value !== null && groupKey) html += line(`percentil em ${ownGroup}`, `${Math.round(percentileOf(own.sorted, m.value))}%`);
+        for (const [name, g] of m.stats.groups) html += line(groupKey ? `média ${name}` : 'média', fmt(g.mean), seriesColor(palette, slotOf.get(name) ?? 0));
+        if (groupKey) html += line('média geral', fmt(m.stats.mean));
+        return html;
+    };
+
+    const series: Record<string, unknown>[] = [];
+    // Link from the design's own protocol mean to the design: how far it stands out.
+    const ownSlot = slotOf.get(ownGroup) ?? 0;
+    series.push({
+        type: 'lines',
+        coordinateSystem: 'cartesian2d',
+        silent: true,
+        z: 1,
+        lineStyle: { color: alpha(seriesColor(palette, ownSlot), 0.55), width: 2 * s },
+        data: metrics.flatMap((m, i) => {
+            const own = m.stats.groups.get(ownGroup);
+            return own && m.value !== null ? [{ coords: [[z(m, own.mean), i], [z(m, m.value), i]] }] : [];
+        }),
+    });
+    for (const [name, slot] of slotOf) {
+        const color = seriesColor(palette, slot);
+        series.push({
+            type: 'scatter',
+            name: groupKey ? `média ${name}` : 'média',
+            z: 2,
+            symbolSize: (name === ownGroup ? 12 : 9) * s,
+            itemStyle: { color, borderColor: t.background, borderWidth: 1 },
+            data: metrics.flatMap((m, i) => {
+                const g = m.stats.groups.get(name);
+                return g ? [{ value: [z(m, g.mean), i], metric: i }] : [];
+            }),
+        });
+    }
+    series.push({
+        type: 'scatter',
+        name: 'este design',
+        symbol: 'diamond',
+        z: 3,
+        symbolSize: 17 * s,
+        itemStyle: { color: t.text, borderColor: seriesColor(palette, ownSlot), borderWidth: 2 },
+        label: {
+            show: spec.showValues !== false,
+            position: 'right',
+            distance: 8 * s,
+            ...textStyle(t, 10.5 * s),
+            formatter: (p: { data: { metric: number } }) => {
+                const m = metrics[p.data.metric]!;
+                const own = m.stats.groups.get(ownGroup);
+                if (m.value === null) return '';
+                return groupKey && own ? `${fmt(m.value)}  {p|p${Math.round(percentileOf(own.sorted, m.value))}}` : fmt(m.value);
+            },
+            rich: { p: { ...textStyle(t, 9.5 * s, true) } },
+        },
+        data: metrics.flatMap((m, i) => (m.value === null ? [] : [{ value: [z(m, m.value), i], metric: i, rowId: row.id }])),
+    });
+
+    const span = Math.max(2, ...series.flatMap((x) => ((x.data as { value?: number[] }[]) ?? []).map((d) => Math.abs(d.value?.[0] ?? 0))));
+    return {
+        empty: null,
+        option: {
+            // The axis unit goes in the subtitle: an axis name would sit on the bottom legend.
+            title: titleBlock({ ...spec, subtitle: spec.subtitle || `${shortName(row.id)}${groupKey ? ` · ${ownGroup}` : ''} · eixo: desvios-padrão da média geral` }, t, s, ctx.lettered),
+            // Legend below: in a tall, narrow cell a top legend pages after two entries.
+            grid: { ...gridFor({ ...spec, subtitle: spec.subtitle || 'x', showLegend: false }, s, { right: 70 * s, top: 12 }), bottom: spec.showLegend !== false && !ctx.compact ? 30 * s : 8 },
+            tooltip: { ...tooltipBase(t, s), trigger: 'item', formatter: (p: { data?: { metric?: number } }) => (p.data?.metric === undefined ? '' : tip(p.data.metric)) },
+            legend: { ...legend(t, s, spec.showLegend !== false && !ctx.compact), top: undefined, bottom: 0, right: undefined, left: 'center', width: '96%' },
+            xAxis: {
+                type: 'value',
+                min: -Math.ceil(span * 1.1 * 2) / 2,
+                max: Math.ceil(span * 1.1 * 2) / 2,
+                ...axis(t, s, spec.xLabel || undefined, { grid: spec.showGrid !== false }),
+            },
+            yAxis: {
+                type: 'category',
+                inverse: true,
+                data: metrics.map((m) => m.label),
+                ...axis(t, s, undefined, { grid: false, category: true }),
+                axisLabel: { ...textStyle(t, 10.5 * s), margin: 8 * s },
+                splitLine: { show: true, lineStyle: { color: alpha(t.axis, 0.35) } },
+            },
+            series: [
+                ...series,
+                {
+                    type: 'line',
+                    silent: true,
+                    data: [],
+                    markLine: { silent: true, symbol: 'none', lineStyle: { color: t.textMuted, type: 'dashed', width: 1 }, label: { show: false }, data: [{ xAxis: 0 }] },
+                },
+            ] as EChartsOption['series'],
+        } as unknown as EChartsOption,
+    };
+}
+
 export function specReady(spec: ChartSpec): boolean {
     const info = CHART_TYPES[spec.type];
     return info.required.every((r) => (r === 'columns' ? (spec.columns?.length ?? 0) > 0 : r === 'gates' ? (spec.gates?.length ?? 0) > 0 : Boolean(spec[r])));
 }
 
 export function buildChart(spec: ChartSpec, ctx: ChartContext): BuiltChart {
+    F = { ...DEFAULT_FONTS, ...ctx.fonts };
     if (!specReady(spec)) {
         const info = CHART_TYPES[spec.type];
         return { option: {}, empty: `Escolha ${info.required.map((r) => (r === 'columns' ? 'as métricas' : r === 'gates' ? 'os critérios' : `o eixo ${r.toUpperCase()}`)).join(' e ')}.` };
@@ -1414,6 +1645,8 @@ export function buildChart(spec: ChartSpec, ctx: ChartContext): BuiltChart {
             return buildParallel(spec, ctx);
         case 'funnel':
             return buildFunnel(spec, ctx);
+        case 'profile':
+            return buildProfile(spec, ctx);
     }
 }
 

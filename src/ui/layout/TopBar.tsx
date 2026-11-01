@@ -2,9 +2,13 @@ import { useState } from 'react';
 import * as E from '@/engine';
 import { run, setPanels, setSequenceMode, toast, toggleAllPanels, useApp, viewer, type PointerTool, type SequenceMode, type Workspace } from '@/store/app';
 import { fetchId, openFiles, openFolder, setTool } from '@/store/actions';
-import { openDatasetFolder, useData } from '@/store/data';
+import { currentDesign, groupView, openChosenPanel, openDatasetFolder, openDesignPanel, setGroupView, toggleChosen, useData } from '@/store/data';
+import { column } from '@/dataset/types';
+import { seriesColor } from '@/panels/theme';
+import { DEFAULT_CHART } from '@/panels/types';
 import { dataRedo, dataUndo, useDataHistory } from '@/store/dataHistory';
 import { redo, undo, useHistory } from '@/store/history';
+import { openSession, saveSession } from '@/store/session';
 import { useFilteredRows } from '@/ui/data/hooks';
 import { Icon } from '../components/Icon';
 import { Button, IconButton, Segmented, TextInput, cx } from '../components/Primitives';
@@ -30,7 +34,7 @@ function DataTopBarExtras() {
             <IconButton icon="undo" title="Desfazer (Ctrl+Z)" disabled={!canUndo} onClick={dataUndo} />
             <IconButton icon="redo" title="Refazer (Ctrl+Y)" disabled={!canRedo} onClick={dataRedo} />
             {dataset && (
-                <span className="fade-in flex min-w-0 items-center gap-2 text-[11.5px] text-text-2">
+                <span className="fade-in flex min-w-0 items-center gap-2 overflow-hidden whitespace-nowrap text-[11.5px] text-text-2">
                     <span className="mono truncate text-text-1" title={dataset.folder}>
                         {dataset.name}
                     </span>
@@ -38,7 +42,74 @@ function DataTopBarExtras() {
                     {selection.size > 0 && <span className="tnum text-accent">· {selection.size} selecionados</span>}
                 </span>
             )}
+            {selection.size === 1 && (
+                <Button icon="layers" onClick={() => openDesignPanel([...selection][0]!)} title="Painel do design: a estrutura dele e o perfil das métricas contra os protocolos">
+                    Design
+                </Button>
+            )}
+            <ChosenControls />
+            <GroupSwitch />
         </div>
+    );
+}
+
+/** Star for the design at hand, and the way to the chosen ones' panel. */
+function ChosenControls() {
+    const design = useData((s) => currentDesign(s));
+    const chosen = useData((s) => s.chosen);
+    const isChosen = design !== null && chosen.includes(design);
+    return (
+        <>
+            {design && (
+                <button
+                    type="button"
+                    onClick={() => toggleChosen(design)}
+                    title={isChosen ? 'Tirar dos escolhidos' : `Marcar ${design} como escolhido`}
+                    className={cx(
+                        'press flex h-7 shrink-0 items-center gap-1.5 rounded-md border px-2 text-[12px] transition-colors',
+                        isChosen ? 'border-warn/60 bg-warn/12 text-warn' : 'border-stroke-2 text-text-1 hover:text-text-0',
+                    )}
+                >
+                    <Icon name="star" size={13} className={isChosen ? 'fill-warn' : ''} />
+                    {isChosen ? 'Escolhido' : 'Escolher'}
+                </button>
+            )}
+            {chosen.length > 0 && (
+                <Button onClick={openChosenPanel} title="Painel dos escolhidos: só os designs marcados com a estrela">
+                    <span className="tnum text-warn">★ {chosen.length}</span> escolhidos
+                </Button>
+            )}
+        </>
+    );
+}
+
+const ALL = '\u0000all';
+
+/** One protocol at a time, or all: shown when the folder holds several protocols. */
+function GroupSwitch() {
+    const dataset = useData((s) => s.dataset);
+    const current = useData((s) => groupView(s));
+    const categories = dataset ? column(dataset, dataset.groupKey)?.categories : undefined;
+    if (!dataset?.groupKey || !categories || categories.length < 2) return null;
+    return (
+        <Segmented<string>
+            className="ml-auto shrink-0"
+            value={current ?? ALL}
+            onChange={(v) => setGroupView(v === ALL ? null : v)}
+            options={[
+                { value: ALL, label: 'Todos', title: 'Todos os protocolos juntos' },
+                ...categories.map((c, i) => ({
+                    value: c,
+                    title: `Só ${c}: gráficos, tabela, filtros e 3D`,
+                    label: (
+                        <>
+                            <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: seriesColor(DEFAULT_CHART.palette, i) }} />
+                            {c}
+                        </>
+                    ),
+                })),
+            ]}
+        />
     );
 }
 
@@ -120,6 +191,8 @@ export function TopBar() {
             <Button icon="open" onClick={() => void openFolder()} title="Abrir pasta de designs na biblioteca (Ctrl+Shift+O)">
                 Pasta
             </Button>
+            <IconButton icon="download" title="Salvar sessão (Ctrl+S): cena 3D, modo Dados, painéis, filtros, escolhidos — tudo como está" onClick={() => void saveSession()} />
+            <IconButton icon="upload" title="Abrir sessão salva (.ppsession)" onClick={() => void openSession()} />
             {workspace === 'structure' ? (
                 <>
                     <TextInput

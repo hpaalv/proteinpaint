@@ -8,6 +8,7 @@ const { app, dialog, ipcMain } = require('electron');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const files = require('../backend/files.cjs');
+const { buildArchive } = require('../backend/archive.cjs');
 const movie = require('../backend/movie.cjs');
 
 /** @param {() => import('electron').BrowserWindow | null} getWin */
@@ -37,6 +38,32 @@ function registerIpc(getWin) {
     ipcMain.handle('files:expandPaths', (_e, paths) => files.expandPaths(paths));
 
     ipcMain.handle('files:read', (_e, paths) => files.readMany(paths));
+
+    ipcMain.handle('files:saveArchive', async (_e, { spec, suggestedName }) => {
+        if (!getWin()) return { ok: false, error: 'Sem janela.' };
+        const res = await dialog.showSaveDialog(getWin(), {
+            title: 'Salvar pacote dos escolhidos',
+            defaultPath: path.join(app.getPath('documents'), suggestedName || 'escolhidos.tar.gz'),
+            filters: [{ name: 'tar.gz', extensions: ['gz', 'tgz'] }],
+        });
+        if (res.canceled || !res.filePath) return { ok: false, canceled: true };
+        try {
+            return await buildArchive(spec, res.filePath);
+        } catch (e) {
+            return { ok: false, error: String(e && e.message ? e.message : e) };
+        }
+    });
+
+    ipcMain.handle('files:openSession', async () => {
+        if (!getWin()) return null;
+        const res = await dialog.showOpenDialog(getWin(), {
+            title: 'Abrir sessão',
+            properties: ['openFile'],
+            filters: [{ name: 'Sessão do ProteinPaint', extensions: ['ppsession', 'json'] }],
+        });
+        if (res.canceled || !res.filePaths[0]) return null;
+        return { path: res.filePaths[0], text: await fs.readFile(res.filePaths[0], 'utf8') };
+    });
 
     ipcMain.handle('files:savePng', async (_e, { dataUrl, suggestedName }) => {
         if (!getWin()) return { ok: false, error: 'Sem janela.' };

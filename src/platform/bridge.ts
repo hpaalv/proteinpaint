@@ -45,6 +45,8 @@ export interface DatasetScan {
     tables: { path: string; size: number }[];
     /** NOTES.md / README.md found in the folder. */
     docs: string[];
+    /** HTML reports in the folder. */
+    pages?: string[];
 }
 
 export type MovieFormat = 'mp4' | 'webm' | 'gif' | 'apng' | 'frames';
@@ -59,6 +61,10 @@ export interface Bridge {
     showFolder(folder: string): Promise<boolean>;
     saveText(text: string, suggestedName: string, filters?: { name: string; extensions: string[] }[]): Promise<{ ok: boolean; path?: string; canceled?: boolean }>;
     writeTemp(name: string, text: string): Promise<string>;
+    /** Packs files, texts and PNGs into a .tar.gz the user places (backend/archive.cjs). */
+    saveArchive(spec: ArchiveSpec, suggestedName: string): Promise<{ ok: boolean; path?: string; size?: number; canceled?: boolean; error?: string }>;
+    /** Picks a saved session file and returns its text. */
+    openSession(): Promise<{ path: string; text: string } | null>;
     openFiles(): Promise<ReadFileResult[]>;
     openFolder(): Promise<{ folder: string | null; files: string[] }>;
     openDataset(): Promise<DatasetScan>;
@@ -108,6 +114,12 @@ export async function readBrowserFile(file: File): Promise<ReadFileResult> {
     }
 }
 
+export interface ArchiveSpec {
+    /** Top folder inside the archive. */
+    name: string;
+    entries: ({ dest: string; src: string } | { dest: string; text: string } | { dest: string; png: string })[];
+}
+
 export const platform = {
     openFiles: (): Promise<ReadFileResult[]> => (window.pp ? window.pp.openFiles() : pickWithInput()),
     openFolder: async () => (window.pp ? window.pp.openFolder() : { folder: null, files: [] }),
@@ -127,13 +139,21 @@ export const platform = {
     onCoreDown: (cb: (e: string | null) => void) => (window.pp ? window.pp.onCoreDown(cb) : () => {}),
     openHtml: async (file: string, title?: string) => (window.pp ? window.pp.openHtml(file, title) : false),
     showFolder: async (folder: string) => (window.pp ? window.pp.showFolder(folder) : false),
-    async saveText(text: string, suggestedName: string) {
-        if (window.pp) return window.pp.saveText(text, suggestedName);
+    async saveText(text: string, suggestedName: string, filters?: { name: string; extensions: string[] }[]) {
+        if (window.pp) return window.pp.saveText(text, suggestedName, filters);
         const a = document.createElement('a');
         a.href = URL.createObjectURL(new Blob([text], { type: 'text/csv' }));
         a.download = suggestedName;
         a.click();
         return { ok: true, path: suggestedName };
+    },
+    async saveArchive(spec: ArchiveSpec, suggestedName: string) {
+        if (!window.pp) return { ok: false, error: 'Exportar o pacote precisa do app desktop ou do servidor.' };
+        return window.pp.saveArchive(spec, suggestedName);
+    },
+    async openSession() {
+        if (!window.pp) return null;
+        return window.pp.openSession();
     },
     writeTemp: async (name: string, text: string) => {
         if (!window.pp) throw new Error('Sem acesso a arquivos fora do app desktop.');

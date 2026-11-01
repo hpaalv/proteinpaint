@@ -35,6 +35,8 @@ contextBridge.exposeInMainWorld('pp', {
     showFolder: (folder) => ipcRenderer.invoke('core:showFolder', folder),
     saveText: (text, suggestedName, filters) => ipcRenderer.invoke('files:saveText', { text, suggestedName, filters }),
     writeTemp: (name, text) => ipcRenderer.invoke('files:writeTemp', { name, text }),
+    saveArchive: (spec, suggestedName) => ipcRenderer.invoke('files:saveArchive', { spec, suggestedName }),
+    openSession: () => ipcRenderer.invoke('files:openSession'),
     /** Drag-and-drop gives File objects; Electron resolves their real paths here. */
     pathForFile: (file) => webUtils.getPathForFile(file),
 });

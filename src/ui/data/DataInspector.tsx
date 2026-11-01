@@ -3,11 +3,12 @@ import * as E from '@/engine';
 import type { Column, ColumnKind, Dataset } from '@/dataset/types';
 import { CHART_TYPES, type ChartSpec, type ChartType, type Gate, type Panel, type StructureCellSpec } from '@/panels/types';
 import { RAMPS, SERIES_PALETTES, THEMES, type RampId, type SeriesPaletteId, type ThemeId } from '@/panels/theme';
-import { gateLabel } from '@/panels/charts';
+import { gateLabel, POINTS_LIMIT, DEFAULT_FONTS } from '@/panels/charts';
 import {
     addPanel,
     cellRowId,
     duplicatePanel,
+    openDesignPanel,
     patchChart,
     patchPanel,
     patchStructure,
@@ -17,14 +18,16 @@ import {
     rowById,
     selectPanel,
     setCellPointer,
+    toggleChosen,
     useData,
 } from '@/store/data';
 import { loadPaths } from '@/store/actions';
-import { useApp } from '@/store/app';
+import { setPanels, useApp } from '@/store/app';
 import { structureViewers } from './StructureCell';
 import { exportPanelImage, exportCellImage, exportTableCsv } from '@/store/dataActions';
 import { Button, Field, IconButton, Section, Segmented, Select, Slider, TextInput, Toggle, cx } from '../components/Primitives';
-import { useActiveCell, useActivePanel } from './hooks';
+import { Icon } from '../components/Icon';
+import { useActiveCell, useActivePanel, useFilteredRows } from './hooks';
 
 // ---------------------------------------------------------------------------
 // Column pickers
@@ -102,7 +105,7 @@ function MultiColumnSelect({ dataset, values, onChange, kinds, label }: { datase
 // Chart menus
 // ---------------------------------------------------------------------------
 
-const CHART_ORDER: ChartType[] = ['scatter', 'histogram', 'violin', 'box', 'bar', 'stacked', 'line', 'heatmap', 'correlation', 'dumbbell', 'parallel', 'funnel'];
+const CHART_ORDER: ChartType[] = ['scatter', 'histogram', 'violin', 'box', 'bar', 'stacked', 'line', 'heatmap', 'correlation', 'dumbbell', 'parallel', 'funnel', 'profile'];
 
 /** A tiny glyph per chart type — faster to recognise than a label alone. */
 function ChartGlyph({ type, className }: { type: ChartType; className?: string }) {
@@ -182,6 +185,13 @@ function ChartGlyph({ type, className }: { type: ChartType; className?: string }
             </>
         ),
         funnel: <path d="M4 5h16l-6 7v7l-4-2v-5z" />,
+        profile: (
+            <>
+                <path d="M12 3v18" strokeDasharray="2 2" />
+                <path d="M4 6h16M4 12h16M4 18h16" opacity="0.35" />
+                <path d="M15 4.5l1.5 1.5-1.5 1.5-1.5-1.5zM7 10.5l1.5 1.5L7 13.5 5.5 12zM17 16.5l1.5 1.5-1.5 1.5-1.5-1.5z" />
+            </>
+        ),
     };
     return (
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" className={className}>
@@ -343,11 +353,45 @@ function GateEditor({ dataset, spec, cellId }: { dataset: Dataset; spec: ChartSp
     );
 }
 
+function ChosenToggle({ id }: { id: string }) {
+    const isChosen = useData((s) => s.chosen.includes(id));
+    return (
+        <Button onClick={() => toggleChosen(id)} title={isChosen ? 'Tirar dos escolhidos' : 'Marcar como escolhido'}>
+            <Icon name="star" size={12} className={isChosen ? 'fill-warn text-warn' : ''} />
+            {isChosen ? 'Escolhido' : 'Marcar como escolhido'}
+        </Button>
+    );
+}
+
+/** Which design a profile shows: pinned, or whatever is selected. */
+function ProfileDesignField({ cellId, spec }: { cellId: string; spec: ChartSpec }) {
+    const selected = useData((s) => (s.selection.size > 0 ? s.selection.values().next().value! : null));
+    const shown = spec.rowId ?? selected;
+    return (
+        <Field label="Design">
+            <div className="mono truncate text-[11.5px] text-text-0" title={shown ?? undefined}>
+                {shown ?? 'nenhum selecionado'}
+            </div>
+            {shown && <ChosenToggle id={shown} />}
+            {spec.rowId ? (
+                <Button onClick={() => patchChart(cellId, { rowId: undefined })} title="Passa a mostrar o design clicado nos gráficos ou na tabela">
+                    Seguir a seleção
+                </Button>
+            ) : (
+                <Button disabled={!selected} onClick={() => selected && patchChart(cellId, { rowId: selected })} title="Mantém este design mesmo quando outro for clicado">
+                    Fixar este design
+                </Button>
+            )}
+        </Field>
+    );
+}
+
 function ChartMenus({ dataset, cellId, spec }: { dataset: Dataset; cellId: string; spec: ChartSpec }) {
     const info = CHART_TYPES[spec.type];
     const numericKinds: ColumnKind[] = ['number'];
     const catKinds: ColumnKind[] = ['category', 'text', 'number'];
     const has = (e: string) => info.encodings.includes(e as never);
+    const shownRows = useFilteredRows().length;
 
     return (
         <>
@@ -369,12 +413,26 @@ function ChartMenus({ dataset, cellId, spec }: { dataset: Dataset; cellId: strin
                 )}
                 {has('y') && <ColumnSelect dataset={dataset} label={spec.type === 'bar' ? 'Valor (vazio = contagem)' : 'Eixo Y'} value={spec.y} kinds={numericKinds} allowEmpty={spec.type === 'bar'} onChange={(y) => patchChart(cellId, { y })} />}
                 {has('y2') && <ColumnSelect dataset={dataset} label="Segunda métrica" value={spec.y2} kinds={numericKinds} allowEmpty onChange={(y2) => patchChart(cellId, { y2 })} />}
-                {has('group') && <ColumnSelect dataset={dataset} label={spec.type === 'stacked' ? 'Empilhar por' : 'Separar séries por'} value={spec.group} kinds={['category', 'text']} allowEmpty onChange={(group) => patchChart(cellId, { group })} />}
+                {has('group') && <ColumnSelect dataset={dataset} label={spec.type === 'stacked' ? 'Empilhar por' : spec.type === 'profile' ? 'Comparar com as médias de' : 'Separar séries por'} value={spec.group} kinds={['category', 'text']} allowEmpty onChange={(group) => patchChart(cellId, { group })} />}
                 {has('color') && <ColumnSelect dataset={dataset} label="Cor por" value={spec.color} allowEmpty onChange={(color) => patchChart(cellId, { color })} />}
                 {has('size') && <ColumnSelect dataset={dataset} label="Tamanho por" value={spec.size} kinds={numericKinds} allowEmpty onChange={(size) => patchChart(cellId, { size })} />}
                 {has('rowKey') && <ColumnSelect dataset={dataset} label="Linhas (vazio = um design por linha)" value={spec.rowKey} kinds={['category', 'text']} allowEmpty onChange={(rowKey) => patchChart(cellId, { rowKey })} />}
                 {has('columns') && <MultiColumnSelect dataset={dataset} label="Métricas" values={spec.columns ?? []} kinds={numericKinds} onChange={(columns) => patchChart(cellId, { columns })} />}
                 {spec.type === 'funnel' && <GateEditor dataset={dataset} spec={spec} cellId={cellId} />}
+                {spec.type === 'profile' && <ProfileDesignField cellId={cellId} spec={spec} />}
+                {(spec.type === 'violin' || spec.type === 'box') && (
+                    <Field label="Pontos (um por design)">
+                        <Segmented<'on' | 'off'>
+                            // Same default as the chart: off for violins and for crowded boxes.
+                            value={(spec.showPoints ?? (spec.type === 'box' && shownRows <= POINTS_LIMIT)) ? 'on' : 'off'}
+                            onChange={(v) => patchChart(cellId, { showPoints: v === 'on' })}
+                            options={[
+                                { value: 'on', label: 'Mostrar' },
+                                { value: 'off', label: 'Ocultar', title: 'Só a forma da distribuição; designs selecionados continuam marcados' },
+                            ]}
+                        />
+                    </Field>
+                )}
                 {(spec.type === 'bar' || spec.type === 'heatmap' || spec.type === 'dumbbell' || spec.type === 'line') && (
                     <Field label="Agregação">
                         <Select
@@ -400,7 +458,7 @@ function ChartMenus({ dataset, cellId, spec }: { dataset: Dataset; cellId: strin
                 <Field label="Subtítulo">
                     <TextInput value={spec.subtitle ?? ''} onChange={(subtitle) => patchChart(cellId, { subtitle })} placeholder="opcional" />
                 </Field>
-                {spec.type !== 'funnel' && spec.type !== 'correlation' && spec.type !== 'heatmap' && spec.type !== 'parallel' && (
+                {spec.type !== 'funnel' && spec.type !== 'correlation' && spec.type !== 'heatmap' && spec.type !== 'parallel' && spec.type !== 'profile' && (
                     <>
                         <Field label="Nome do eixo X">
                             <TextInput value={spec.xLabel ?? ''} onChange={(xLabel) => patchChart(cellId, { xLabel })} placeholder="padrão: nome da coluna" />
@@ -457,7 +515,6 @@ function ChartMenus({ dataset, cellId, spec }: { dataset: Dataset; cellId: strin
                     {(spec.type === 'violin' || spec.type === 'box') && (
                         <>
                             <Toggle checked={spec.showBox ?? true} onChange={(showBox) => patchChart(cellId, { showBox })} label="Quartis" />
-                            <Toggle checked={spec.showPoints ?? spec.type === 'box'} onChange={(showPoints) => patchChart(cellId, { showPoints })} label="Pontos" />
                         </>
                     )}
                     {spec.type === 'line' && <Toggle checked={spec.showBand ?? false} onChange={(showBand) => patchChart(cellId, { showBand })} label="Banda de erro" />}
@@ -547,6 +604,10 @@ function DesignMenus({ dataset, cellId, spec }: { dataset: Dataset; cellId: stri
                 >
                     Abrir no modo Estrutura
                 </Button>
+                <Button disabled={!row} title="Painel novo com esta estrutura e o perfil das métricas contra os protocolos" onClick={() => row && openDesignPanel(row.id)}>
+                    Painel do design
+                </Button>
+                {row && <ChosenToggle id={row.id} />}
             </div>
             {row && numeric.length > 0 && (
                 <div className="grid grid-cols-[1fr_auto] gap-x-3 gap-y-0.5 text-[11px]">
@@ -703,6 +764,29 @@ function PanelMenus({ panel }: { panel: Panel }) {
                 </div>
                 <Slider label="Espaço entre células" value={panel.gap} min={0} max={32} step={1} defaultValue={12} onChange={(gap) => patchPanel({ gap })} format={(v) => `${v.toFixed(0)} px`} />
                 <Toggle checked={panel.letters} onChange={(letters) => patchPanel({ letters })} label="Letras nas células (A, B, C)" />
+                <Toggle checked={panel.scope === 'chosen'} onChange={(on) => patchPanel({ scope: on ? 'chosen' : undefined })} label="Só os designs escolhidos (★)" />
+            </Section>
+            <Section title="Fontes">
+                {(
+                    [
+                        ['title', 'Títulos', 8, 24],
+                        ['axis', 'Nomes dos eixos', 7, 20],
+                        ['tick', 'Valores dos eixos', 6, 18],
+                        ['legend', 'Legenda', 6, 18],
+                    ] as const
+                ).map(([key, label, min, max]) => (
+                    <Slider
+                        key={key}
+                        label={label}
+                        value={panel.fonts?.[key] ?? DEFAULT_FONTS[key]}
+                        min={min}
+                        max={max}
+                        step={0.5}
+                        defaultValue={DEFAULT_FONTS[key]}
+                        onChange={(v) => patchPanel({ fonts: { ...panel.fonts, [key]: v } })}
+                        format={(v) => `${v.toFixed(1)} px`}
+                    />
+                ))}
             </Section>
             <Section title="Tema">
                 <Segmented<ThemeId>
@@ -814,6 +898,7 @@ export function DataInspector() {
                     ]}
                 />
                 {cell && <IconButton icon="trash" size={24} title="Remover célula" onClick={() => removeCell(cell.id)} />}
+                <IconButton icon="panelRight" size={24} title="Ocultar este painel (\\ oculta todos)" onClick={() => setPanels({ right: false })} />
             </div>
             <div className="scroll-themed min-h-0 flex-1 overflow-x-hidden overflow-y-auto">
                 <div key={`${tab}-${cell?.id ?? 'none'}`} className="panel-enter stagger">

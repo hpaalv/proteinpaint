@@ -3,9 +3,10 @@ import type { ECharts } from 'echarts';
 import { buildChart, type ChartContext } from '@/panels/charts';
 import type { ChartSpec } from '@/panels/types';
 import { THEMES, type ThemeId } from '@/panels/theme';
-import { rowById, selectBrushed, setHovered, toggleSelected, useData } from '@/store/data';
+import { clearSelection, filterToBin, rowById, scopeRows, selectBrushed, setHovered, toggleSelected, useData } from '@/store/data';
 import { loadPaths } from '@/store/actions';
 import { toast, useApp } from '@/store/app';
+import { applyFilters, type Filter } from '@/dataset/types';
 import { useFilteredRows } from './hooks';
 import { Chart } from '../components/Chart';
 import { Icon } from '../components/Icon';
@@ -24,19 +25,27 @@ interface BrushParams {
  * diffs the option internally, so a hover that only changes opacity still animates
  * smoothly instead of redrawing from scratch.
  */
-export function ChartCell({ cellId, spec, theme, fontScale, compact, lettered }: { cellId: string; spec: ChartSpec; theme: ThemeId; fontScale: number; compact: boolean; lettered?: boolean }) {
+export function ChartCell({ cellId, spec, theme, fontScale, fonts, compact, lettered }: { cellId: string; spec: ChartSpec; theme: ThemeId; fontScale: number; fonts?: ChartContext['fonts']; compact: boolean; lettered?: boolean }) {
     const dataset = useData((s) => s.dataset);
     const selection = useData((s) => s.selection);
     const hovered = useData((s) => s.hovered);
     const instance = useRef<ECharts | null>(null);
 
-    const rows = useFilteredRows();
+    const filtered = useFilteredRows();
+    const filters = useData((s) => s.filters);
+
+    // A histogram shows its own metric's range filter as dimmed bins rather than hiding them.
+    const own = spec.type === 'histogram' ? filters.find((f): f is Extract<Filter, { kind: 'range' }> => f.kind === 'range' && f.key === spec.x) : undefined;
+    const rows = useMemo(
+        () => (own && dataset ? scopeRows(applyFilters(dataset.rows, filters.filter((f) => f !== own), dataset.idKey)) : filtered),
+        [own, dataset, filters, filtered],
+    );
 
     const built = useMemo(() => {
         if (!dataset) return { option: {}, empty: 'Abra uma pasta de análise.' };
-        const ctx: ChartContext = { dataset, rows, selection, hovered, theme: THEMES[theme], fontScale, compact, lettered };
+        const ctx: ChartContext = { dataset, rows, selection, hovered, theme: THEMES[theme], fontScale, fonts, compact, lettered, ownRange: own ? { min: own.min, max: own.max } : undefined };
         return buildChart(spec, ctx);
-    }, [dataset, rows, selection, hovered, spec, theme, fontScale, compact, lettered]);
+    }, [dataset, rows, selection, hovered, spec, theme, fontScale, fonts, compact, lettered, own]);
 
     // Series data holds the row ids; a brush gives back data indices per series.
     const events = useMemo(
@@ -94,12 +103,21 @@ export function ChartCell({ cellId, spec, theme, fontScale, compact, lettered }:
             events={events}
             onReady={(c) => {
                 instance.current = c;
-                if (c) chartInstances.set(cellId, c);
+                if (c) {
+                    chartInstances.set(cellId, c);
+                    // A click on empty space (no mark under it) clears the selection; the 3D cells keep their design.
+                    c.getZr().on('click', (e) => {
+                        if (!e.target && useData.getState().selection.size) clearSelection();
+                    });
+                }
                 else chartInstances.delete(cellId);
             }}
             onClick={(p) => {
-                const id = (p as { data?: { rowId?: string } }).data?.rowId;
-                if (id) toggleSelected(id, (p.event?.event as MouseEvent | undefined)?.shiftKey ?? false);
+                const data = p as { data?: { rowId?: string; bin?: [number, number] } };
+                const shift = (p.event?.event as MouseEvent | undefined)?.shiftKey ?? false;
+                if (data.data?.bin && spec.x) return filterToBin(spec.x, data.data.bin[0], data.data.bin[1], shift);
+                const id = data.data?.rowId;
+                if (id) toggleSelected(id, shift);
             }}
         />
     );

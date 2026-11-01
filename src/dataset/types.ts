@@ -58,16 +58,47 @@ export interface Dataset {
     rows: DatasetRow[];
     /** Column holding the row id / design name. */
     idKey: string;
+    /**
+     * Column that tells the groups apart when the folder holds one table per subfolder
+     * (protocols compared side by side); null for a single table.
+     */
+    groupKey: string | null;
+    /** Per group value: its subfolder and the table its rows came from (for exporting the same layout). */
+    groupTables?: Record<string, { folder: string; table: string }>;
     /** Structures not matched to a row (targets, references), by file. */
     loose: LooseStructure[];
     /** Rows that matched a structure file. */
     matched: number;
     /** Notes file found next to the table (NOTES.md / README.md), as text. */
     notes: string | null;
+    /** HTML reports found in the folder (static figures from the pipeline). */
+    pages: string[];
 }
 
 export const numericColumns = (d: Dataset): Column[] => d.columns.filter((c) => c.kind === 'number');
 export const categoricalColumns = (d: Dataset): Column[] => d.columns.filter((c) => c.kind === 'category');
+
+/**
+ * The handful of columns worth filtering on by default: the group, then the headline
+ * metrics of a design campaign (confidence, interface energy, score, RMSD) and the
+ * pass/fail flags. Everything else stays one click away rather than on screen.
+ */
+export function essentialColumns(d: Dataset, n = 7): Column[] {
+    const out: Column[] = [];
+    const add = (c: Column | undefined) => c && !out.includes(c) && out.push(c);
+    add(column(d, d.groupKey));
+    const numeric = d.columns.filter((c) => c.kind === 'number' && c.missing < 0.5 && c.range && c.range[1] > c.range[0]);
+    const patterns = [/i_?ptm/i, /pae/i, /plddt/i, /^dG_separated$|^dG$|ddg|dG_/i, /score/i, /rmsd/i, /area|dsasa/i];
+    for (const p of patterns) {
+        if (out.length >= n) break;
+        add(numeric.find((c) => p.test(c.key) && !out.includes(c)));
+    }
+    for (const c of numeric) if (out.length < n) add(c);
+    // Boolean pass/fail columns ("passa_qualidade", "accepted"): the most used filter of all.
+    for (const c of d.columns) if (c.kind === 'category' && c.key !== d.groupKey && /^(passa|pass|accept|ok_|is_)/i.test(c.key)) add(c);
+    if (!d.groupKey) add(d.columns.find((c) => c.kind === 'category' && (c.categories?.length ?? 0) > 1 && (c.categories?.length ?? 0) <= 12));
+    return out;
+}
 
 export function column(d: Dataset, key: string | null | undefined): Column | undefined {
     return key ? d.columns.find((c) => c.key === key) : undefined;

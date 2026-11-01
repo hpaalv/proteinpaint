@@ -1,5 +1,90 @@
 # Estado do projeto
 
+## 2026-10-30 — Escolhidos, pacote .tar.gz, sessões, filtros em blocos
+
+- **Escolhidos** (`chosen` no store, entra no Ctrl+Z): estrela na barra de cima (age sobre o design do
+  painel do design, ou o único selecionado), no menu do perfil/3D e na tabela. "★ N escolhidos" abre o
+  **painel dos escolhidos** (`openChosenPanel`): `Panel.scope = 'chosen'` restringe gráficos, tabela e
+  contagens (`scopeRows`, `useFilteredRows`); comparação por protocolo com pontos + coordenadas
+  paralelas das métricas principais. Toggle "Só os designs escolhidos" em Painel.
+- **Pacote .tar.gz** (`exportChosenArchive` → `saveArchive` na ponte → `backend/archive.cjs`, `tar -czf`):
+  mesma organização da entrada (`<protocolo>/metadata.csv` com só as linhas escolhidas, cortadas do
+  arquivo original — cabeçalho e linhas idênticos —, `<protocolo>/structures/…`), `escolhidos.csv`
+  com tudo junto e `graficos/` (painel inteiro + cada gráfico, 300 dpi, sem a seleção esmaecendo).
+  Web: grava no marvin (caminho confinado por `guard`) ou baixa (montado no temp do servidor).
+  `Dataset.groupTables` guarda pasta e tabela de cada grupo.
+- **Sessão** (`.ppsession`, botões ↓/↑ na barra de cima, Ctrl+S): stores inteiros menos o transitório
+  (app, data, resultados de cálculo, protocolos concluídos, estilos salvos) + cena 3D
+  (`engine/session.ts`: árvore do Mol* com os dados da estrutura, entradas com refs, medições,
+  câmera, look, paleta de cadeias, corte, hidrogênios). Câmera: o Mol* reenquadra a cena alguns
+  quadros depois do `setSnapshot`, por isso é aplicada duas vezes. Histórico de desfazer não vai.
+- **Filtros em blocos** (`dataset/blocks.ts`): Triagem, AF2 initial guess, Oráculo, BindCraft,
+  Campanha, Reprevisto, Rosetta, Especificidade, Sequência, Outras — principais à vista, "mais N"
+  expande, busca por métrica; estado dos blocos (`filterBlocks`) vai na sessão.
+- Verificado: escolher 6 (2 por protocolo), painel dos escolhidos (tabela 6), pacote 1,6 MB conferido
+  (`tar -tzf`, cabeçalho e linhas iguais ao original); sessão Dados ida e volta; cena 1HSG (cor de
+  cadeia, seleção de 40 átomos, câmera igual à gravada); selftest4 26/26, selftest 11/11.
+
+## 2026-10-30 — Modo Dados: um protocolo por vez, painel do design, pontos opcionais
+
+- **Protocolo por vez**: seletor "Todos · bc2 · rfd3 · rfd4" na barra de cima (`GroupSwitch`,
+  `setGroupView`/`groupView`). É um filtro de uma categoria na coluna do grupo, então tudo (gráficos,
+  tabela, 3D, Ctrl+Z) já respeita; cores continuam as do protocolo (`slot`).
+- **Gráfico "Perfil do design"** (`profile`, `buildProfile`): métricas nas linhas, eixo em z-score
+  contra todos os designs (unidades diferentes numa escala só). Losango = o design (rótulo com valor e
+  percentil no protocolo), pontos = média de cada protocolo, traço da média do próprio protocolo até
+  o design. Estatística sobre o conjunto inteiro (não o filtrado), em cache por `Dataset`. Design fixo
+  (`rowId`) ou seguindo a seleção; métricas no menu "Métricas".
+- **Painel do design** (`openDesignPanel`): botão na barra de cima (1 selecionado) e no menu do 3D.
+  Painel 2×2: estrutura fixa no design (interações ligadas) + perfil com as métricas essenciais.
+  Reabrir o mesmo design volta ao painel existente.
+- **Pontos dos violinos/caixas**: controle "Pontos — Mostrar/Ocultar" no topo de Dados. Padrão
+  desligado acima de 1500 designs (`POINTS_LIMIT`; o swarm vira uma parede). Sem pontos, o eixo Y
+  vinha só das medianas (a escala sai dos dados das séries) e o violino estourava a célula: dois
+  pontos invisíveis nos extremos da densidade. Designs selecionados continuam marcados (losango).
+- Verificado em `results` (15 097) e `results_2`: troca para rfd3 (4291), painel do design com 9
+  métricas, pontos liga/desliga; selftest4 26/26.
+
+## 2026-10-29 — Modo Dados: pastas com vários protocolos; filtros enxutos
+
+**Adendo (pasta `nras/results`, 15 097 designs):**
+- `_extraido/pmhc_pkg/metrics.csv` (outro esquema) cancelava o agrupamento inteiro. Causa: exigíamos
+  que *todas* as subpastas tivessem o mesmo cabeçalho. Agora vale o maior conjunto de pastas que
+  concorda entre si; as demais ficam fora da comparação (continuam no seletor de tabela).
+- Em `bc2/` havia 75 tabelas (chunks do af2ig/rosetta, `metadata_origem.csv`): `folderTable` escolhe
+  a mais rasa e, entre as de nome "metadata…", a de nome mais simples (`metadata.csv`).
+- Cor do grupo dependia da posição entre os grupos *presentes* (rfd4 saía laranja onde bc2/rfd3 não
+  têm ipTM, ou com filtro). `groupRows` devolve `slot` = posição na coluna inteira; todos os gráficos
+  colorem por ele.
+- Violino/caixa: eixo numérico de −0,5 com passo 1 punha os rótulos nas bordas (−0,5, 0,5…), meio
+  grupo à esquerda. Rótulos fixados em 0, 1, 2 (`axisLabel.customValues`).
+- Histograma por grupo: barras lado a lado saíam da faixa que contam; agora sobrepostas na largura da
+  faixa. Legenda da dispersão com cor da série; legenda limitada a 55% para não cobrir o título.
+- Verificado: `results` abre em ~5 s, 15 097/15 097 com estrutura; painel com os 12 tipos agrupados
+  por protocolo (com e sem filtro); selftest4 26/26.
+- Pontos "recarregando" a cada ação: todo hover/clique refaz a opção com `notMerge`, e a animação
+  de entrada rodava de novo (acima de ~3000 pontos o ECharts ainda desenha em blocos progressivos).
+  `Chart.tsx`: só o primeiro desenho anima; séries com `progressive: 0`. O espalhamento dos pontos
+  nos violinos/caixas (`swarmOffsets`) era O(n²) — segundos por hover com 10 mil designs; agora
+  janela deslizante + contagem por faixa (mesmo resultado, ~30× mais rápido). Hover: ~70 ms.
+- Histograma: clique numa barra filtra a métrica para a faixa (`filterToBin`); shift+clique estende;
+  clicar de novo na faixa que já é o filtro o remove. O histograma ignora o filtro da própria
+  métrica (`ownRange`) e esmaece as faixas fora, para as vizinhas continuarem clicáveis.
+
+- **Grupos por subpasta** (`src/dataset/load.ts`): uma tabela por subpasta com ≥ 80% das colunas
+  em comum (`results_2/{bc2,rfd3,rfd4}/metadata.csv` + `structures/`) vira um dataset só. A coluna
+  de grupo é a que já traz o nome da pasta (`protocolo`), senão uma nova `grupo`; categorias na
+  ordem das pastas, então cada protocolo tem a mesma cor em todos os gráficos. Estruturas casam
+  dentro da pasta do próprio grupo; ids repetidos entre grupos ganham `grupo/`. A troca de tabela
+  oferece "Todos os grupos (juntos)" ou cada tabela sozinha. `Dataset.groupKey`.
+- **Painel inicial comparativo** (`comparisonPanel`, data.ts): ipTM × ΔG colorido por protocolo,
+  violinos de ipTM, score e ΔG/dSASA por protocolo, histograma de PAE por protocolo e a célula 3D.
+- **Filtros enxutos** (`essentialColumns`, DataSidebar): grupo + métricas-chave (ipTM, PAE, pLDDT,
+  ΔG, score, RMSD) + colunas passa/falha; o resto em "Adicionar filtro" (busca), removível com ×.
+- Botão de ocultar no cabeçalho do painel esquerdo e do direito (além da barra de cima e de `\`).
+- Verificado: `results_2` → 60 designs, 60 com 3D, `groupKey = protocolo`, clique leva o design à
+  célula 3D, zero erros; `selftest4.cjs` 26/26 (tabela única continua igual).
+
 ## 2026-10-29 — Lote de correções do usuário (testado pelo navegador no HPC)
 
 ### Corrigido (causa → conserto)

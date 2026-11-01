@@ -7,6 +7,12 @@ este documento diz **onde o trabalho parou, o que vem a seguir e quais armadilha
 
 ## 0. Última sessão: modo HPC (2026-10-27) — leia primeiro
 
+> **2026-10-30:** modo Dados ganhou protocolos lado a lado, protocolo por vez, painel do design,
+> escolhidos + painel dos escolhidos, pacote .tar.gz, sessões (.ppsession) e filtros em blocos.
+> Detalhes e causas em `docs/STATUS.md` (entradas de 2026-10-29/30). Selftests: rodar no login
+> com xvfb e **passar a estrutura** ao `selftest.cjs` (`… selftest.cjs <saída> ~/.cache/proteinpaint/test/1hsg.pdb --no-sandbox …`).
+
+
 **Onde você está:** há duas máquinas. Esta seção vale para o **HPC** ("marvin", Slurm, repositório em
 `~/pd/proteinpaint`, usuário `paulo.alves`); as seções 1–9 abaixo descrevem o **notebook** do
 usuário (GPU NVIDIA, `~/Downloads/app/protein_paint`). Confira com `hostname` antes de seguir

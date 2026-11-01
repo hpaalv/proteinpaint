@@ -22,6 +22,7 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const files = require('../backend/files.cjs');
+const { buildArchive } = require('../backend/archive.cjs');
 const movie = require('../backend/movie.cjs');
 const { createCore } = require('../backend/core.cjs');
 
@@ -144,6 +145,13 @@ const METHODS = {
         const real = guard(file);
         await fsp.writeFile(real, files.pngBytes(dataUrl));
         return { ok: true, path: real };
+    },
+    // Every source and the output are confined like any other path from the client.
+    buildArchive: (spec, out) => buildArchive(spec, guard(out), guard),
+    /** Download variant: built in the server's temp folder, then fetched through /api/raw. */
+    buildArchiveTemp: async (spec, name) => {
+        await fsp.mkdir(TEMP_DIR, { recursive: true });
+        return buildArchive(spec, path.join(TEMP_DIR, `${Date.now()}_${path.basename(String(name || 'escolhidos.tar.gz'))}`), guard);
     },
     mkdir: async (dir) => {
         const real = guard(dir);

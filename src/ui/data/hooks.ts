@@ -16,7 +16,15 @@ import { useData } from '@/store/data';
 export function useFilteredRows(): DatasetRow[] {
     const dataset = useData((s) => s.dataset);
     const filters = useData((s) => s.filters);
-    return useMemo(() => (dataset ? applyFilters(dataset.rows, filters, dataset.idKey) : []), [dataset, filters]);
+    const scope = useData((s) => s.panels.find((p) => p.id === s.activePanelId)?.scope);
+    const chosen = useData((s) => s.chosen);
+    return useMemo(() => {
+        if (!dataset) return [];
+        const rows = applyFilters(dataset.rows, filters, dataset.idKey);
+        if (scope !== 'chosen') return rows;
+        const set = new Set(chosen);
+        return rows.filter((r) => set.has(r.id));
+    }, [dataset, filters, scope, chosen]);
 }
 
 export function useActivePanel(): Panel | null {

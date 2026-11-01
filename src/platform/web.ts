@@ -169,6 +169,35 @@ const webBridge: Bridge = {
         save('Salvar tabela', suggestedName, (path) => call('writeText', path, text), () => URL.createObjectURL(new Blob([text], { type: 'text/csv' }))),
     savePng: (dataUrl, suggestedName) => save('Salvar imagem', suggestedName, (path) => call('writePng', path, dataUrl), () => dataUrl),
     writeTemp: (name, text) => call<string>('writeTemp', name, text),
+    async saveArchive(spec, suggestedName) {
+        const r = await askFile({ kind: 'save', title: 'Salvar pacote dos escolhidos (.tar.gz)', suggestedName, start: await startDir() });
+        if (!r) return { ok: false, canceled: true };
+        try {
+            if (r.kind === 'download') {
+                // Built on the server first (the structures live there), then downloaded.
+                const built = await call<{ ok: boolean; path: string; size: number }>('buildArchiveTemp', spec, suggestedName);
+                download(rawUrl(built.path, true), suggestedName);
+                return { ok: true, path: `${suggestedName} (download)`, size: built.size };
+            }
+            if (r.kind !== 'paths' || !r.paths[0]) return { ok: false, canceled: true };
+            return await call<{ ok: boolean; path: string; size: number }>('buildArchive', spec, r.paths[0]);
+        } catch (e) {
+            return { ok: false, error: e instanceof Error ? e.message : String(e) };
+        }
+    },
+    async openSession() {
+        const r = await askFile({ kind: 'open', title: 'Abrir sessão (.ppsession)', start: await startDir() });
+        if (!r) return null;
+        if (r.kind === 'local') {
+            const f = r.files[0];
+            return f ? { path: f.name, text: await f.text() } : null;
+        }
+        const path = r.kind === 'paths' ? r.paths[0] : undefined;
+        if (!path) return null;
+        const [file] = await readFiles([path]);
+        if (!file?.ok || !file.bytes) throw new Error(file?.error ?? `Não foi possível ler ${path}`);
+        return { path, text: new TextDecoder().decode(file.bytes) };
+    },
 
     async openFiles() {
         const r = await askFile({ kind: 'open', title: 'Abrir estruturas', start: await startDir() });

@@ -1,6 +1,6 @@
 import { useMemo, useRef, useState } from 'react';
 import { numberOf, stringOf } from '@/dataset/types';
-import { focusRow, setHovered, toggleSelected, useData } from '@/store/data';
+import { focusRow, setHovered, toggleChosen, toggleSelected, useData } from '@/store/data';
 import { useFilteredRows } from './hooks';
 import { Icon } from '../components/Icon';
 import { cx } from '../components/Primitives';
@@ -19,6 +19,8 @@ export function DataTable() {
     const selection = useData((s) => s.selection);
     const focused = useData((s) => s.focused);
     const hovered = useData((s) => s.hovered);
+    const chosenList = useData((s) => s.chosen);
+    const chosen = useMemo(() => new Set(chosenList), [chosenList]);
     const height = useData((s) => s.tableHeight);
     const sort = useData((s) => s.tableSort);
     const scrollRef = useRef<HTMLDivElement>(null);
@@ -128,6 +130,17 @@ export function DataTable() {
                                 >
                                     <td className="mono truncate px-2" title={row.id}>
                                         <span className="flex items-center gap-1">
+                                            <button
+                                                type="button"
+                                                title={chosen.has(row.id) ? 'Tirar dos escolhidos' : 'Marcar como escolhido'}
+                                                onClick={(e) => {
+                                                    e.stopPropagation();
+                                                    toggleChosen(row.id);
+                                                }}
+                                                className={cx('shrink-0', chosen.has(row.id) ? 'text-warn' : 'text-text-2/40 hover:text-warn')}
+                                            >
+                                                <Icon name="star" size={10} className={chosen.has(row.id) ? 'fill-warn' : ''} />
+                                            </button>
                                             {row.structurePath && <Icon name="target" size={9} className="shrink-0 text-accent/70" />}
                                             <span className="truncate">{row.id}</span>
                                         </span>

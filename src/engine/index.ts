@@ -113,3 +113,4 @@ export { labelSelection, clearLabels, DEFAULT_LABEL_STYLE } from './labels';
 export type { LabelStyle, LabelContent } from './labels';
 export type { SceneSnapshot } from './history';
 export type { ComputeInput } from './export';
+export { exportScene, importScene, type SavedScene } from './session';

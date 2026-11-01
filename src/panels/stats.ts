@@ -255,21 +255,31 @@ export function hashJitter(key: string): number {
 export function swarmOffsets(values: number[], span: number, markerSpan: number): number[] {
     const order = values.map((v, i) => [v, i] as const).sort((a, b) => a[0] - b[0]);
     const offsets = new Array<number>(values.length).fill(0);
-    const placed: { v: number; o: number }[] = [];
-    for (const [v, i] of order) {
-        // Only neighbours within one marker height can collide.
-        const near = placed.filter((p) => Math.abs(p.v - v) < markerSpan);
-        let o = 0;
+    // Offsets are whole slots (0, ±1, ±2… marker widths), so a collision is "same slot
+    // among the points within one marker height". Sorted by value, those points are a
+    // sliding window: per-slot counts keep this linear. Scanning every placed point
+    // instead was quadratic — seconds per redraw for 10 000 designs.
+    const used = new Map<number, number>();
+    const slots: number[] = [];
+    let start = 0;
+    for (let k = 0; k < order.length; k++) {
+        const [v, i] = order[k]!;
+        while (start < k && v - order[start]![0] >= markerSpan) {
+            const s = slots[start++]!;
+            used.set(s, used.get(s)! - 1);
+        }
+        let slot = 0;
         for (let step = 0; step < 64; step++) {
-            const candidate = step === 0 ? 0 : (step % 2 ? 1 : -1) * Math.ceil(step / 2) * markerSpan;
-            if (Math.abs(candidate) > span) break;
-            if (!near.some((p) => Math.abs(p.o - candidate) < markerSpan * 0.92)) {
-                o = candidate;
+            const candidate = step === 0 ? 0 : (step % 2 ? 1 : -1) * Math.ceil(step / 2);
+            if (Math.abs(candidate * markerSpan) > span) break;
+            if (!used.get(candidate)) {
+                slot = candidate;
                 break;
             }
         }
-        offsets[i] = o;
-        placed.push({ v, o });
+        slots.push(slot);
+        used.set(slot, (used.get(slot) ?? 0) + 1);
+        offsets[i] = slot * markerSpan;
     }
     return offsets;
 }

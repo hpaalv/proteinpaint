@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import { THEMES } from '@/panels/theme';
 import { cellLetter, type Cell, type Panel } from '@/panels/types';
+import { essentialColumns } from '@/dataset/types';
 import { addChartCell, addStructureCell, addCell, duplicateCell, followingCount, moveCell, receivingCell, removeCell, selectCell, useData } from '@/store/data';
 import { Icon } from '../components/Icon';
 import { cx, IconButton } from '../components/Primitives';
 import { ChartCell } from './ChartCell';
+import { exportChosenArchive } from '@/store/dataActions';
 import { StructureCell } from './StructureCell';
 
 /** Cell being dragged or resized, in grid units. */
@@ -93,6 +95,11 @@ function AddMenu({ onClose }: { onClose: () => void }) {
         { label: 'Dumbbell', icon: 'chart', run: () => addChartCell({ type: 'dumbbell', x: category[0]?.key, y: numeric[0]?.key, y2: numeric[1]?.key }) },
         { label: 'Paralelas', icon: 'chart', run: () => addChartCell({ type: 'parallel', columns: numeric.slice(0, 5).map((c) => c.key) }) },
         { label: 'Funil', icon: 'chart', run: () => addChartCell({ type: 'funnel', gates: [] }) },
+        {
+            label: 'Perfil do design',
+            icon: 'chart',
+            run: () => addChartCell({ type: 'profile', columns: dataset ? essentialColumns(dataset, 10).filter((c) => c.kind === 'number').map((c) => c.key) : [], group: dataset?.groupKey ?? undefined }),
+        },
         { label: 'Estrutura 3D', icon: 'target', run: () => addStructureCell() },
         { label: 'Texto / legenda', icon: 'edit', run: () => addCell({ kind: 'text', text: { text: 'Legenda do painel.', size: 12, align: 'left', caption: true } }) },
     ];
@@ -190,6 +197,7 @@ export function PanelCanvas({ panel }: { panel: Panel }) {
             <div className="flex h-8 shrink-0 items-center gap-2 border-b border-stroke px-3">
                 <span className="truncate text-[12px] font-semibold">{panel.title || 'Painel'}</span>
                 {panel.subtitle && <span className="truncate text-[11px] text-text-2">{panel.subtitle}</span>}
+                {panel.scope === 'chosen' && <ChosenBadge />}
                 <span className="flex-1" />
                 <span className="tnum text-[10.5px] text-text-2">
                     {panel.cols}×{panel.rows} · {panel.cells.length} célula{panel.cells.length === 1 ? '' : 's'}
@@ -216,7 +224,7 @@ export function PanelCanvas({ panel }: { panel: Panel }) {
                         <div key={cell.id} style={cellSpan(cell)} className={cx('min-h-0 min-w-0', drag?.cellId === cell.id && 'opacity-40')}>
                             <CellChrome panel={panel} cell={cell} active={cell.id === activeCellId}>
                                 {cell.content.kind === 'chart' && (
-                                    <ChartCell cellId={cell.id} spec={cell.content.chart} theme={panel.theme} fontScale={fontScale(cell)} compact={cell.w * cell.h === 1 && panel.cols > 2} lettered={panel.letters} />
+                                    <ChartCell cellId={cell.id} spec={cell.content.chart} theme={panel.theme} fontScale={fontScale(cell)} fonts={panel.fonts} compact={cell.w * cell.h === 1 && panel.cols > 2} lettered={panel.letters} />
                                 )}
                                 {cell.content.kind === 'structure' && <StructureCell cellId={cell.id} spec={cell.content.structure} theme={panel.theme} />}
                                 {cell.content.kind === 'text' && (
@@ -255,5 +263,25 @@ export function PanelCanvas({ panel }: { panel: Panel }) {
                 </div>
             </div>
         </div>
+    );
+}
+
+/** A chosen-only panel says so: its table and counts are not the whole folder. */
+function ChosenBadge() {
+    const n = useData((s) => s.chosen.length);
+    const exporting = useData((s) => s.exporting);
+    return (
+        <>
+            <span className="tnum shrink-0 rounded bg-warn/12 px-1.5 text-[10.5px] text-warn">★ só os {n} escolhidos</span>
+            <button
+                type="button"
+                disabled={exporting}
+                onClick={() => void exportChosenArchive()}
+                title="Pacote .tar.gz com a mesma organização da pasta de entrada: por protocolo, metadados (só os escolhidos), estruturas e os gráficos deste painel"
+                className="press flex h-6 shrink-0 items-center gap-1 rounded-md border border-warn/50 px-2 text-[11px] text-warn hover:bg-warn/10 disabled:opacity-50"
+            >
+                <Icon name="download" size={12} /> {exporting ? 'Empacotando…' : 'Exportar .tar.gz'}
+            </button>
+        </>
     );
 }

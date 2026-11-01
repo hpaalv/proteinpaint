@@ -13,6 +13,7 @@ const gunzip = promisify(zlib.gunzip);
 const STRUCTURE_EXT = /\.(pdb|ent|cif|mmcif|bcif|pdbqt)(\.gz)?$/i;
 const TABLE_EXT = /\.(csv|tsv|txt)$/i;
 const DOC_EXT = /\.(md|rst)$/i;
+const PAGE_EXT = /\.html?$/i;
 
 /**
  * Reads one structure file and gunzips it here, so the renderer receives plain
@@ -92,6 +93,8 @@ async function scanDataset(root) {
     const structures = [];
     const tables = [];
     const docs = [];
+    // Reports exported next to the data (Plotly/Bokeh pages), shown as they are in the app.
+    const pages = [];
     async function walk(dir, depth) {
         let entries;
         try {
@@ -112,12 +115,15 @@ async function scanDataset(root) {
                 if (stat && stat.size < 64 * 1024 * 1024) tables.push({ path: full, size: stat.size });
             } else if (DOC_EXT.test(entry.name)) {
                 docs.push(full);
+            } else if (PAGE_EXT.test(entry.name)) {
+                pages.push(full);
             }
         }
     }
     await walk(root, 0);
     structures.sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
-    return { folder: root, structures, tables, docs };
+    pages.sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+    return { folder: root, structures, tables, docs, pages };
 }
 
 /** Structures that exist only in memory (fetched from RCSB) are written here so the Python tools can read them. */

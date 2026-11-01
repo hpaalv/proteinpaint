@@ -61,11 +61,13 @@ export function Chart({
     eventsRef.current = events;
     const readyRef = useRef(onReady);
     readyRef.current = onReady;
+    const drawn = useRef(false);
 
     useEffect(() => {
         if (!ref.current) return;
         const c = echarts.init(ref.current, undefined, { renderer });
         chart.current = c;
+        drawn.current = false;
         c.on('click', (p) => clickRef.current?.(p as echarts.ECElementEvent));
         const names = new Set(Object.keys(eventsRef.current ?? {}));
         for (const name of names) c.on(name, (p: unknown) => eventsRef.current?.[name]?.(p));
@@ -86,7 +88,16 @@ export function Chart({
     }, [renderer, group]);
 
     useEffect(() => {
-        chart.current?.setOption({ ...BASE, ...option }, { notMerge: true });
+        const c = chart.current;
+        if (!c) return;
+        // Each option is a full rebuild (notMerge), and a hover or click changes it: with the
+        // entry animation on every update the points re-grew each time, and above a few
+        // thousand points ECharts also drew them in chunks over several frames. So only the
+        // first draw animates, and every series is drawn in one frame.
+        const series = Array.isArray(option.series) ? option.series.map((x) => ({ progressive: 0, ...x })) : option.series;
+        c.setOption({ ...BASE, ...option, series, ...(drawn.current ? { animation: false } : {}) } as ChartOption, { notMerge: true });
+        // An empty placeholder ("choose the Y axis") does not count as the first draw.
+        if (Array.isArray(series) && series.length > 0) drawn.current = true;
     }, [option]);
 
     return <div ref={ref} className={className} style={{ height, width: '100%' }} />;

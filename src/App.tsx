@@ -4,6 +4,7 @@ import { run, toast, toggleAllPanels, useApp, viewer } from '@/store/app';
 import { browseStep, openFiles, openFolder, setTool } from '@/store/actions';
 import { dataRedo, dataUndo } from '@/store/dataHistory';
 import { redo, undo } from '@/store/history';
+import { saveSession } from '@/store/session';
 import { Inspector, TAB_KEYS } from '@/ui/layout/Inspector';
 import { SequenceTrack } from '@/ui/layout/SequenceTrack';
 import { Sidebar } from '@/ui/layout/Sidebar';
@@ -37,6 +38,11 @@ function useShortcuts() {
                 e.preventDefault();
                 if (inData) dataRedo();
                 else void redo();
+                return;
+            }
+            if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 's') {
+                e.preventDefault();
+                void saveSession();
                 return;
             }
             if (e.ctrlKey && e.key.toLowerCase() === 'o') {

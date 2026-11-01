@@ -1,8 +1,11 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { platform } from '@/platform/bridge';
+import { setPanels } from '@/store/app';
 import type { Column, Dataset, Filter } from '@/dataset/types';
 import { filterLabel, numberOf } from '@/dataset/types';
+import { metricBlocks } from '@/dataset/blocks';
 import { histogram } from '@/panels/stats';
-import { addFilter, addStructureCell, clearFilters, clearSelection, keepSelection, openDatasetFolder, removeFilter, setHovered, useData, useTable } from '@/store/data';
+import { addFilter, addStructureCell, clearFilters, clearSelection, keepSelection, openDatasetFolder, removeFilter, setBlockUi, setHovered, useData, useTable } from '@/store/data';
 import { useFilteredRows } from './hooks';
 import { Icon, type IconName } from '../components/Icon';
 import { Button, Collapse, Empty, IconButton, Spinner, TextInput, cx } from '../components/Primitives';
@@ -100,8 +103,8 @@ function CategoryChips({ column, selected, onChange }: { column: Column; selecte
     );
 }
 
-function ColumnRow({ dataset, column, filters }: { dataset: Dataset; column: Column; filters: Filter[] }) {
-    const [open, setOpen] = useState(false);
+function ColumnRow({ dataset, column, filters, defaultOpen = false, onRemove }: { dataset: Dataset; column: Column; filters: Filter[]; defaultOpen?: boolean; onRemove?: () => void }) {
+    const [open, setOpen] = useState(defaultOpen);
     const rangeFilter = filters.find((f): f is Extract<Filter, { kind: 'range' }> => f.kind === 'range' && f.key === column.key);
     const catFilter = filters.find((f): f is Extract<Filter, { kind: 'categories' }> => f.kind === 'categories' && f.key === column.key);
     const filtered = Boolean(rangeFilter || catFilter);
@@ -119,6 +122,19 @@ function ColumnRow({ dataset, column, filters }: { dataset: Dataset; column: Col
                 <span className={cx('min-w-0 flex-1 truncate text-[11.5px]', filtered ? 'text-accent' : 'text-text-0')}>{column.label}</span>
                 {column.unit && <span className="shrink-0 text-[10px] text-text-2">{column.unit}</span>}
                 {filtered && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" />}
+                {onRemove && (
+                    <span
+                        role="button"
+                        title="Tirar da lista de filtros"
+                        onClick={(e) => {
+                            e.stopPropagation();
+                            onRemove();
+                        }}
+                        className="shrink-0 rounded text-text-2 hover:text-err"
+                    >
+                        <Icon name="close" size={10} />
+                    </span>
+                )}
                 {expandable && <Icon name="chevron" size={10} className={cx('shrink-0 text-text-2 transition-transform duration-300', open && 'rotate-90')} />}
             </button>
             <Collapse open={open}>
@@ -153,6 +169,31 @@ function ColumnRow({ dataset, column, filters }: { dataset: Dataset; column: Col
     );
 }
 
+/** An HTML report from the folder, full screen. Read as text into srcdoc so it works the same on desktop and web. */
+function PageViewer({ path, onClose }: { path: string; onClose: () => void }) {
+    const [html, setHtml] = useState<string | null>(null);
+    useEffect(() => {
+        platform.readText(path).then(setHtml, (e) => setHtml(`<p style="font:14px sans-serif">Não foi possível ler ${path}: ${String(e)}</p>`));
+    }, [path]);
+    return (
+        <div className="fixed inset-0 z-50 flex flex-col bg-bg-0">
+            <div className="flex h-9 shrink-0 items-center gap-2 border-b border-stroke px-3">
+                <span className="min-w-0 flex-1 truncate text-[12px] text-text-1" title={path}>
+                    {path.split('/').pop()}
+                </span>
+                <IconButton icon="close" size={24} title="Fechar" onClick={onClose} />
+            </div>
+            {html === null ? (
+                <div className="flex flex-1 items-center justify-center">
+                    <Spinner size={20} className="text-accent" />
+                </div>
+            ) : (
+                <iframe title={path} srcDoc={html} sandbox="allow-scripts" className="flex-1 border-0 bg-white" />
+            )}
+        </div>
+    );
+}
+
 export function DataSidebar() {
     const dataset = useData((s) => s.dataset);
     const loading = useData((s) => s.loading);
@@ -161,6 +202,9 @@ export function DataSidebar() {
     const otherTables = useData((s) => s.otherTables);
     const [search, setSearch] = useState('');
     const [columnQuery, setColumnQuery] = useState('');
+    const [page, setPage] = useState<string | null>(null);
+    useData((s) => s.extraFilters); // re-render when the short list changes
+    const blockUi = useData((s) => s.filterBlocks);
     const rows = useFilteredRows();
 
     if (loading) {
@@ -185,14 +229,14 @@ export function DataSidebar() {
         );
     }
 
-    const groups = new Map<string, Column[]>();
+    // Blocks by tool (Rosetta, AF2 initial guess…), headline metrics first; a column
+    // already filtered or pinned earlier stays on screen even with its block collapsed to them.
+    const blocks = metricBlocks(dataset);
+    const extra = useData.getState().extraFilters;
+    const groupColumn = dataset.columns.find((c) => c.key === dataset.groupKey);
+    const isFiltered = (c: Column) => filters.some((f) => f.kind !== 'search' && f.key === c.key);
     const query = columnQuery.trim().toLowerCase();
-    for (const c of dataset.columns) {
-        if (query && !c.label.toLowerCase().includes(query) && !c.key.toLowerCase().includes(query)) continue;
-        const list = groups.get(c.group);
-        if (list) list.push(c);
-        else groups.set(c.group, [c]);
-    }
+    const matches = (c: Column) => c.label.toLowerCase().includes(query) || c.key.toLowerCase().includes(query);
 
     return (
         <aside className="flex w-[290px] shrink-0 flex-col border-r border-stroke bg-bg-1">
@@ -201,6 +245,7 @@ export function DataSidebar() {
                     {dataset.name}
                 </span>
                 <IconButton icon="open" size={22} title="Abrir outra pasta" onClick={() => void openDatasetFolder()} />
+                <IconButton icon="panelLeft" size={22} title="Ocultar este painel (\\ oculta todos)" onClick={() => setPanels({ left: false })} />
             </div>
 
             <div className="flex shrink-0 flex-col gap-2 border-b border-stroke px-3 pb-2.5">
@@ -213,6 +258,16 @@ export function DataSidebar() {
                         <span className="text-text-0">{dataset.matched}</span> com 3D
                     </span>
                 </div>
+                {dataset.pages.length > 0 && (
+                    <div className="flex flex-col gap-1">
+                        {dataset.pages.map((p) => (
+                            <Button key={p} icon="chart" onClick={() => setPage(p)} title={p}>
+                                <span className="truncate">{p.split('/').pop()}</span>
+                            </Button>
+                        ))}
+                    </div>
+                )}
+                {page && <PageViewer path={page} onClose={() => setPage(null)} />}
                 {otherTables.length > 0 && (
                     <select
                         value={dataset.tablePath}
@@ -222,7 +277,7 @@ export function DataSidebar() {
                     >
                         {[dataset.tablePath, ...otherTables].map((p) => (
                             <option key={p} value={p}>
-                                {p.split('/').pop()}
+                                {p === dataset.folder.replace(/\/$/, '') ? 'Todos os grupos (juntos)' : p.startsWith(`${dataset.folder.replace(/\/$/, '')}/`) ? p.slice(dataset.folder.replace(/\/$/, '').length + 1) : p.split('/').pop()}
                             </option>
                         ))}
                     </select>
@@ -269,26 +324,64 @@ export function DataSidebar() {
                 </div>
             )}
 
-            <div className="flex h-7 shrink-0 items-center gap-1 px-3">
-                <span className="text-[10.5px] font-semibold tracking-wider text-text-2 uppercase">Colunas</span>
-                <input
-                    value={columnQuery}
-                    onChange={(e) => setColumnQuery(e.target.value)}
-                    onKeyDown={(e) => e.stopPropagation()}
-                    placeholder="filtrar…"
-                    className="ml-auto h-5 w-24 rounded border border-stroke bg-bg-0 px-1.5 text-[10.5px] outline-none focus:border-accent"
-                />
-            </div>
             <div className="scroll-themed min-h-0 flex-1 overflow-y-auto px-1.5 pb-2">
-                {[...groups.entries()].map(([group, columns]) => (
-                    <div key={group} className="mb-1">
-                        <div className="px-2 py-1 text-[10px] font-semibold tracking-wider text-text-2 uppercase">{group}</div>
-                        {columns.map((c) => (
-                            <ColumnRow key={c.key} dataset={dataset} column={c} filters={filters} />
-                        ))}
-                    </div>
-                ))}
-                {groups.size === 0 && <Empty>Nenhuma coluna com esse nome.</Empty>}
+                <div className="flex items-center gap-1 px-2 pt-2 pb-1">
+                    <span className="flex-1 text-[10px] font-semibold tracking-wider text-text-2 uppercase">Filtros</span>
+                </div>
+                {groupColumn && <ColumnRow dataset={dataset} column={groupColumn} filters={filters} defaultOpen />}
+                <div className="px-1 pb-1">
+                    <input
+                        value={columnQuery}
+                        onChange={(e) => setColumnQuery(e.target.value)}
+                        onKeyDown={(e) => {
+                            e.stopPropagation();
+                            if (e.key === 'Escape') setColumnQuery('');
+                        }}
+                        placeholder={`buscar métrica… (${blocks.reduce((n, b) => n + b.principal.length + b.rest.length, 0)})`}
+                        className="h-6 w-full rounded border border-stroke bg-bg-0 px-1.5 text-[11px] outline-none focus:border-accent"
+                    />
+                </div>
+                {query && !blocks.some((b) => [...b.principal, ...b.rest].some(matches)) && <Empty>Nenhuma métrica com esse nome.</Empty>}
+                {query
+                    ? blocks.flatMap((b) => [...b.principal, ...b.rest]).filter(matches).map((c) => <ColumnRow key={c.key} dataset={dataset} column={c} filters={filters} />)
+                    : blocks.map((b) => {
+                          const ui = blockUi[b.id] ?? {};
+                          const pinned = b.rest.filter((c) => isFiltered(c) || extra.includes(c.key));
+                          const shown = ui.all ? [...b.principal, ...b.rest] : [...b.principal, ...pinned];
+                          const active = [...b.principal, ...b.rest].filter(isFiltered).length;
+                          const hidden = b.rest.length - (ui.all ? b.rest.length : pinned.length);
+                          return (
+                              <div key={b.id} className="mt-1">
+                                  <button
+                                      type="button"
+                                      onClick={() => setBlockUi(b.id, { closed: !ui.closed })}
+                                      className="flex h-6 w-full items-center gap-1 rounded px-1.5 text-left text-[10.5px] font-semibold text-text-1 hover:bg-bg-2"
+                                  >
+                                      <Icon name={ui.closed ? 'chevron' : 'chevronDown'} size={10} className="shrink-0 text-text-2" />
+                                      <span className="min-w-0 flex-1 truncate">{b.label}</span>
+                                      {active > 0 && <span className="tnum rounded bg-accent/15 px-1 text-[9.5px] text-accent">{active}</span>}
+                                      <span className="tnum text-[9.5px] font-normal text-text-2">{b.principal.length + b.rest.length}</span>
+                                  </button>
+                                  {!ui.closed && (
+                                      <div className="pl-1.5">
+                                          {shown.map((c) => (
+                                              <ColumnRow key={c.key} dataset={dataset} column={c} filters={filters} />
+                                          ))}
+                                          {(hidden > 0 || ui.all) && b.rest.length > 0 && (
+                                              <button
+                                                  type="button"
+                                                  onClick={() => setBlockUi(b.id, { all: !ui.all })}
+                                                  className="flex h-5 w-full items-center gap-1 rounded px-2 text-left text-[10.5px] text-text-2 hover:text-text-0"
+                                              >
+                                                  <Icon name={ui.all ? 'up' : 'plus'} size={9} />
+                                                  {ui.all ? 'só as principais' : `mais ${hidden}`}
+                                              </button>
+                                          )}
+                                      </div>
+                                  )}
+                              </div>
+                          );
+                      })}
             </div>
 
             {dataset.loose.length > 0 && (

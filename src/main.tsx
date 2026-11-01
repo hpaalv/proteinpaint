@@ -10,6 +10,7 @@ import * as data from '@/store/data';
 import * as history from '@/store/history';
 import * as protocol from '@/compute/protocol';
 import * as dataActions from '@/store/dataActions';
+import { restoreSessionJson, sessionJson } from '@/store/session';
 import { funnelSteps, specReady } from '@/panels/charts';
 import { renderPanel, renderChartCell } from '@/panels/export';
 import { chartInstances } from '@/ui/data/ChartCell';
@@ -49,6 +50,7 @@ if (new URLSearchParams(location.search).has('selftest')) {
             exportApi: { renderPanel, renderChartCell },
             hydrogens: { addHydrogens },
             setSequenceMode,
+            session: { sessionJson, restoreSessionJson },
         },
     });
 }

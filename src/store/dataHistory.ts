@@ -12,7 +12,7 @@ import { create } from 'zustand';
 import { toast } from './app';
 import { useData, type DataState } from './data';
 
-type Doc = Pick<DataState, 'panels' | 'filters' | 'activePanelId' | 'activeCellId'>;
+type Doc = Pick<DataState, 'panels' | 'filters' | 'chosen' | 'activePanelId' | 'activeCellId'>;
 
 interface DataHistoryState {
     past: Doc[];
@@ -25,7 +25,7 @@ const COALESCE_MS = 600;
 
 export const useDataHistory = create<DataHistoryState>(() => ({ past: [], future: [] }));
 
-const docOf = (s: DataState): Doc => ({ panels: s.panels, filters: s.filters, activePanelId: s.activePanelId, activeCellId: s.activeCellId });
+const docOf = (s: DataState): Doc => ({ panels: s.panels, filters: s.filters, chosen: s.chosen, activePanelId: s.activePanelId, activeCellId: s.activeCellId });
 
 let applying = false;
 let lastRecord = 0;
@@ -37,7 +37,7 @@ useData.subscribe((state, prev) => {
         useDataHistory.setState({ past: [], future: [] });
         return;
     }
-    if (state.panels === prev.panels && state.filters === prev.filters) return;
+    if (state.panels === prev.panels && state.filters === prev.filters && state.chosen === prev.chosen) return;
     const now = performance.now();
     const burst = now - lastRecord < COALESCE_MS;
     lastRecord = now;

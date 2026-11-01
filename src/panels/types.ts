@@ -26,7 +26,8 @@ export type ChartType =
     | 'correlation'
     | 'dumbbell'
     | 'parallel'
-    | 'funnel';
+    | 'funnel'
+    | 'profile';
 
 export type Aggregate = 'mean' | 'median' | 'max' | 'min' | 'count' | 'sum';
 
@@ -62,6 +63,8 @@ export interface ChartSpec {
     y?: string;
     /** dumbbell: the second value; scatter: optional second series. */
     y2?: string;
+    /** profile: the design shown; empty follows the selection. */
+    rowId?: string;
     /** Splits into series / groups (a categorical column). */
     group?: string;
     /** Colours points by this column (categorical or numeric). */
@@ -224,6 +227,14 @@ export const CHART_TYPES: Record<ChartType, ChartTypeInfo> = {
         encodings: ['columns', 'color'],
         required: ['columns'],
     },
+    profile: {
+        id: 'profile',
+        label: 'Perfil do design',
+        hint: 'Um design contra a média do seu protocolo e dos outros, métrica por métrica (em desvios-padrão).',
+        encodings: ['columns', 'group'],
+        required: ['columns'],
+        categorical: ['group'],
+    },
     funnel: {
         id: 'funnel',
         label: 'Funil',
@@ -318,6 +329,8 @@ export interface Cell {
 export interface Panel {
     id: string;
     title: string;
+    /** 'chosen': every chart, the table and the counts see only the chosen designs. */
+    scope?: 'chosen';
     subtitle: string;
     /** Grid size; cells are placed inside it. */
     cols: number;
@@ -329,6 +342,8 @@ export interface Panel {
     /** Letter each cell (A, B, C…) as figure panels do. */
     letters: boolean;
     cells: Cell[];
+    /** Base font sizes of the charts (px); missing keys use the defaults. */
+    fonts?: { title?: number; axis?: number; tick?: number; legend?: number };
     /** Figure width in mm, for export at a chosen dpi. */
     widthMm: number;
     created: number;

@@ -76,7 +76,7 @@ export function parseDelimited(text: string, delimiter: string): string[][] {
 }
 
 /** Delimiter that splits the header into the most fields. */
-function sniffDelimiter(firstLine: string): string {
+export function sniffDelimiter(firstLine: string): string {
     let best = ',';
     let bestCount = 0;
     for (const d of [',', '\t', ';']) {
@@ -134,7 +134,8 @@ function describe(key: string): { group: string; label: string; unit?: string } 
     const prefix = m?.[1] ?? '';
     const group = GROUP_LABELS[prefix] ?? (m ? prefix : 'Geral');
     const rest = m && GROUP_LABELS[prefix] ? m[2]! : key;
-    const label = rest.replace(/_/g, ' ');
+    // The pipeline's oracle_ columns are AF2 initial-guess scores: shown under that name.
+    const label = /^oracle_/.test(key) ? key.replace(/^oracle_/, 'af2_ig_') : rest.replace(/_/g, ' ');
     const unit = /area/i.test(key) ? 'Å²' : /rmsd|dist/i.test(key) ? 'Å' : /angle/i.test(key) ? '°' : undefined;
     return { group, label, unit };
 }
@@ -208,52 +209,179 @@ export interface LoadResult {
     otherTables: string[];
 }
 
+interface RawTable {
+    path: string;
+    header: string[];
+    body: string[][];
+}
+
+async function readTable(path: string): Promise<RawTable> {
+    const text = await platform.readText(path);
+    const firstLine = text.slice(0, text.indexOf('\n') === -1 ? text.length : text.indexOf('\n'));
+    const table = parseDelimited(text, sniffDelimiter(firstLine));
+    if (table.length < 2) throw new Error(`"${path.split('/').pop()}" não tem linhas de dados.`);
+    const header = table[0]!.map((h, i) => h.trim() || `coluna_${i + 1}`);
+    const body = table.slice(1).filter((r) => r.some((v) => v.trim() !== ''));
+    return { path, header, body };
+}
+
+const preferredTable = (tables: { path: string; size: number }[]) =>
+    tables.find((t) => /metric|metadata|designs?|summary|table/i.test(t.path.split('/').pop()!)) ?? [...tables].sort((a, b) => b.size - a.size)[0]!;
+
+/**
+ * The table that describes a group folder: the shallowest ones first, since chunked
+ * intermediate outputs (`af2ig/chunks/*.tsv`) sit deeper than the folder's own table,
+ * then the one named like a metadata table, the plainest name winning
+ * (`metadata.csv` over `metadata_origem.csv`).
+ */
+function folderTable(root: string, tables: { path: string; size: number }[]) {
+    const depth = (p: string) => p.slice(root.length).split('/').length;
+    const top = Math.min(...tables.map((t) => depth(t.path)));
+    const shallow = tables.filter((t) => depth(t.path) === top);
+    const named = shallow.filter((t) => /metric|metadata|designs?|summary|table/i.test(t.path.split('/').pop()!));
+    if (named.length) return [...named].sort((a, b) => a.path.length - b.path.length)[0]!;
+    return preferredTable(shallow);
+}
+
+/** Top-level subfolder of `root` that holds `path`, or null for a file in the root itself. */
+function topFolder(root: string, path: string): string | null {
+    if (!path.startsWith(`${root}/`)) return null;
+    const parts = path.slice(root.length + 1).split('/');
+    return parts.length > 1 ? parts[0]! : null;
+}
+
+/**
+ * One table per subfolder with (nearly) the same columns — `results/<protocol>/metadata.csv`
+ * beside `<protocol>/structures/` — is one comparison, not a choice of tables: the rows
+ * are merged and each one remembers which subfolder (protocol) it came from.
+ */
+async function findGroupTables(scan: DatasetScan, root: string): Promise<{ group: string; table: RawTable }[] | null> {
+    const byFolder = new Map<string, { path: string; size: number }[]>();
+    for (const t of scan.tables) {
+        const folder = topFolder(root, t.path);
+        if (!folder) continue;
+        const list = byFolder.get(folder);
+        if (list) list.push(t);
+        else byFolder.set(folder, [t]);
+    }
+    if (byFolder.size < 2) return null;
+    const read: { group: string; table: RawTable }[] = [];
+    for (const [group, tables] of [...byFolder.entries()].sort((a, b) => a[0].localeCompare(b[0], undefined, { numeric: true }))) {
+        // An unreadable or empty table only drops its own folder.
+        const table = await readTable(folderTable(root, tables).path).catch(() => null);
+        if (table) read.push({ group, table });
+    }
+    // Same schema: most columns shared. A stray subfolder with some other table (an
+    // extracted package, scripts) is left out instead of cancelling the comparison, so
+    // the groups are the largest set of folders that agree with one another.
+    const similar = (a: string[], b: string[]) => {
+        const set = new Set(a);
+        return b.filter((h) => set.has(h)).length / Math.max(a.length, b.length) >= 0.8;
+    };
+    let groups: { group: string; table: RawTable }[] = [];
+    for (const seed of read) {
+        const cluster = read.filter((g) => similar(seed.table.header, g.table.header));
+        if (cluster.length > groups.length) groups = cluster;
+    }
+    return groups.length >= 2 ? groups : null;
+}
+
 /** Reads the dataset of a scanned folder; `tablePath` picks a table other than the default. */
 export async function loadDataset(scan: DatasetScan, tablePath?: string): Promise<LoadResult> {
     if (!scan.folder) throw new Error('Nenhuma pasta aberta.');
     if (scan.tables.length === 0) throw new Error('A pasta não tem nenhuma tabela (.csv/.tsv) com os metadados.');
+    const root = scan.folder.replace(/\/$/, '');
 
-    // Default table: prefer a file named like metrics/metadata, else the largest.
-    const preferred = scan.tables.find((t) => /metric|metadata|designs?|summary|table/i.test(t.path));
-    const chosen = tablePath ?? (preferred ?? [...scan.tables].sort((a, b) => b.size - a.size)[0]!).path;
+    // The folder itself as "table" means the merged groups.
+    const grouped = !tablePath || tablePath === root ? await findGroupTables(scan, root) : null;
+    const chosen = grouped ? root : (tablePath ?? preferredTable(scan.tables).path);
+    const parts: { group: string | null; table: RawTable }[] = grouped ?? [{ group: null, table: await readTable(chosen) }];
 
-    const text = await platform.readText(chosen);
-    const firstLine = text.slice(0, text.indexOf('\n') === -1 ? text.length : text.indexOf('\n'));
-    const table = parseDelimited(text, sniffDelimiter(firstLine));
-    if (table.length < 2) throw new Error(`"${chosen.split('/').pop()}" não tem linhas de dados.`);
+    // Union of the headers, in first-seen order.
+    const header: string[] = [];
+    for (const part of parts) for (const h of part.table.header) if (!header.includes(h)) header.push(h);
 
-    const header = table[0]!.map((h, i) => h.trim() || `coluna_${i + 1}`);
-    const body = table.slice(1).filter((r) => r.some((v) => v.trim() !== ''));
+    // The group column: one the tables already carry with the folder name as its value
+    // ("protocolo"), or a new "grupo" column.
+    let groupKey: string | null = null;
+    if (grouped) {
+        groupKey =
+            header.find((h) =>
+                parts.every((part) => {
+                    const c = part.table.header.indexOf(h);
+                    return c >= 0 && part.table.body.every((r) => (r[c] ?? '').trim().toLowerCase() === part.group!.toLowerCase());
+                }),
+            ) ?? null;
+        if (!groupKey) {
+            groupKey = 'grupo';
+            header.unshift(groupKey);
+        }
+    }
+
+    const body: string[][] = [];
+    const groupOf: (string | null)[] = [];
+    for (const part of parts) {
+        for (const r of part.table.body) {
+            body.push(header.map((h) => (h === groupKey && !part.table.header.includes(h) ? part.group! : (r[part.table.header.indexOf(h)] ?? ''))));
+            groupOf.push(part.group);
+        }
+    }
     const columns = header.map((key, c) => buildColumn(key, body.map((r) => r[c] ?? '')));
+    if (groupKey) {
+        const g = columns.find((c) => c.key === groupKey)!;
+        g.kind = 'category';
+        g.group = 'Geral';
+        // Folder order, so every chart gives each protocol the same colour.
+        g.categories = parts.map((part) => body[groupOf.indexOf(part.group)]?.[header.indexOf(groupKey!)]?.trim() ?? part.group!);
+        columns.splice(columns.indexOf(g), 1);
+        columns.unshift(g);
+    }
 
-    const byStem = new Map<string, string>();
-    for (const p of scan.structures) byStem.set(stem(p), p);
-    const idKey = pickIdKey(header, columns, body, new Set(byStem.keys()));
+    // Structures match by file stem, inside their own group's folder when grouped
+    // (two protocols may reuse a design name).
+    const stemsIn = (group: string | null) => {
+        const map = new Map<string, string>();
+        for (const p of scan.structures) if (group === null || topFolder(root, p) === group) map.set(stem(p), p);
+        return map;
+    };
+    const stemMaps = new Map<string | null, Map<string, string>>();
+    for (const part of parts) stemMaps.set(part.group, stemsIn(part.group));
+    const allStems = new Set<string>();
+    for (const m of stemMaps.values()) for (const k of m.keys()) allStems.add(k);
+    const idKey = pickIdKey(header, columns, body, allStems);
     const idIndex = header.indexOf(idKey);
 
+    const seen = new Map<string, number>();
+    for (const r of body) {
+        const id = (r[idIndex] ?? '').trim();
+        seen.set(id, (seen.get(id) ?? 0) + 1);
+    }
     const rows: DatasetRow[] = body.map((r, index) => {
         const values: Record<string, string | number | null> = {};
         for (let c = 0; c < header.length; c++) {
-            const col = columns[c]!;
+            const col = columns.find((x) => x.key === header[c])!;
             const raw = (r[c] ?? '').trim();
             values[col.key] = col.kind === 'number' ? toNumber(raw) : isMissing(raw) ? null : raw;
         }
-        const id = (r[idIndex] ?? '').trim() || `linha ${index + 1}`;
-        return { id, values, structurePath: byStem.get(id) ?? null, index };
+        const raw = (r[idIndex] ?? '').trim() || `linha ${index + 1}`;
+        const group = groupOf[index] ?? null;
+        // Ids stay unique across groups: a name repeated in two protocols gets its prefix.
+        const id = group && (seen.get(raw) ?? 0) > 1 ? `${group}/${raw}` : raw;
+        return { id, values, structurePath: stemMaps.get(group)?.get(raw) ?? null, index };
     });
 
     const claimed = new Set(rows.map((r) => r.structurePath).filter((p): p is string => p !== null));
-    const root = scan.folder.replace(/\/$/, '');
     const loose: LooseStructure[] = scan.structures
         .filter((p) => !claimed.has(p))
         .map((path) => {
             const relative = path.startsWith(root) ? path.slice(root.length + 1) : path;
-            const parts = relative.split('/');
-            return { path, name: stem(path), group: parts.length > 1 ? parts[parts.length - 2]! : 'raiz' };
+            const segs = relative.split('/');
+            return { path, name: stem(path), group: segs.length > 1 ? segs[segs.length - 2]! : 'raiz' };
         });
 
     const notesPath = scan.docs.find((p) => /notes|readme/i.test(p)) ?? scan.docs[0];
     const notes = notesPath ? await platform.readText(notesPath).catch(() => null) : null;
+    const groupable = new Set(scan.tables.map((t) => topFolder(root, t.path)).filter(Boolean)).size >= 2;
 
     return {
         dataset: {
@@ -263,10 +391,18 @@ export async function loadDataset(scan: DatasetScan, tablePath?: string): Promis
             columns,
             rows,
             idKey,
+            groupKey,
+            groupTables: groupKey
+                ? Object.fromEntries(
+                      parts.map((part) => [body[groupOf.indexOf(part.group)]?.[header.indexOf(groupKey)]?.trim() ?? part.group!, { folder: part.group!, table: part.table.path }]),
+                  )
+                : undefined,
             loose,
             matched: claimed.size,
             notes,
+            pages: scan.pages ?? [],
         },
-        otherTables: scan.tables.map((t) => t.path).filter((p) => p !== chosen),
+        // A folder of groups offers each group's table alone, and the folder (all merged) back.
+        otherTables: [...(groupable ? [root] : []), ...scan.tables.map((t) => t.path)].filter((p) => p !== chosen),
     };
 }
