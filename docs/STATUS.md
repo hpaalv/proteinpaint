@@ -1,5 +1,22 @@
 # Estado do projeto
 
+## 2026-11-27 — README com prints; venv dos cálculos ausente nesta cópia
+
+**README** reescrito com o que o app faz, as integrações e 13 prints em `docs/img/` (modo Dados,
+ranqueamento, painel do design, painel exportado, estrutura, estúdio, Rosetta, APBS, KVFinder,
+MHCXGraph). Todos saíram dos `selftest*.cjs` (`capturePage`), sem captura de tela do sistema.
+
+**Cálculos falhavam em silêncio:** o repositório foi movido de `~/Downloads/app/protein_paint` para
+`~/projetos/proteinpaint` e o `.pyenv` (fora do git) não veio junto. Sem ele o `ppcore` não sobe:
+o `selftest2` gerou os prints sem resultado nenhum na cena e travou no fim, e o passo de
+hidrogênios do `selftest8` estourou o tempo (120 s). Recriado com a receita do `CLAUDE.md`;
+depois disso `selftest2` **19/19** e `selftest8` sem falhas.
+
+**Atenção:** `selftest2/3/5/6/7/8` apontam para `~/Downloads/analises/na1_binder_9_model_7.cif`,
+que não existe mais nessa pasta (está na lixeira). Esta rodada usou cópias dos scripts com o
+caminho trocado. Rodada completa: `selftest` 13/13, `selftest3` 28/28, `selftest4` 27/27,
+`selftest9` 10/10, `selftest10` 14/14.
+
 ## 2026-11-19 — Pacote do IRAK4: papéis das cadeias, direção das métricas e categorias cortadas
 
 **Pasta do usuário:** `~/Downloads/irak4/irak_final/results` — 399 binders de IRAK4, protocolo
