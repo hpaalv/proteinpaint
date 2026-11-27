@@ -29,7 +29,8 @@ import {
     swarmOffsets,
 } from './stats';
 import { alpha, FONT, MONO, ramp, rampColors, seriesColor, THEMES, type ChartTheme } from './theme';
-import { CHART_TYPES, DEFAULT_CHART, type Aggregate, type ChartSpec, type Gate } from './types';
+import { computeRanking, type RankingSpec } from '@/dataset/ranking';
+import { CHART_TYPES, DEFAULT_CHART, lowerIsBetter, type Aggregate, type ChartSpec, type Gate } from './types';
 
 export interface ChartContext {
     dataset: Dataset;
@@ -53,6 +54,9 @@ export interface ChartContext {
      * bin stays on screen (bins outside dimmed) and neighbours can still be clicked.
      */
     ownRange?: { min: number; max: number };
+    /** Ranking chart: the session's ranking (columns, weights) and the chosen designs, starred. */
+    ranking?: RankingSpec;
+    chosen?: Set<string>;
 }
 
 export interface BuiltChart {
@@ -1446,6 +1450,8 @@ function buildFunnel(spec: ChartSpec, ctx: ChartContext): BuiltChart {
 interface MetricStats {
     mean: number;
     sd: number;
+    /** Every finite value, sorted (percentiles and the min–max scale of the radar). */
+    sorted: number[];
     /** Per group: mean and the sorted values (for the design's percentile). */
     groups: Map<string, { mean: number; sorted: number[] }>;
 }
@@ -1459,7 +1465,7 @@ function metricStats(dataset: Dataset, key: string, groupKey: string | undefined
     const cacheKey = `${key}\u0000${groupKey ?? ''}`;
     const hit = byKey.get(cacheKey);
     if (hit) return hit;
-    const all = finite(dataset.rows.map((r) => numberOf(r, key)));
+    const all = finite(dataset.rows.map((r) => numberOf(r, key))).sort((a, b) => a - b);
     const mean = all.reduce((a, b) => a + b, 0) / Math.max(1, all.length);
     const sd = Math.sqrt(all.reduce((a, b) => a + (b - mean) ** 2, 0) / Math.max(1, all.length - 1));
     const groups = new Map<string, { mean: number; sorted: number[] }>();
@@ -1467,7 +1473,7 @@ function metricStats(dataset: Dataset, key: string, groupKey: string | undefined
         const values = finite(g.rows.map((r) => numberOf(r, key))).sort((a, b) => a - b);
         if (values.length) groups.set(g.name, { mean: values.reduce((a, b) => a + b, 0) / values.length, sorted: values });
     }
-    const out = { mean, sd, groups };
+    const out = { mean, sd, sorted: all, groups };
     byKey.set(cacheKey, out);
     return out;
 }
@@ -1608,6 +1614,337 @@ function buildProfile(spec: ChartSpec, ctx: ChartContext): BuiltChart {
     };
 }
 
+// ---------------------------------------------------------------------------
+// Design radar
+// ---------------------------------------------------------------------------
+
+/** Mid-rank percentile, 0–100: ties count half, so flipping the direction is just 100 − p. */
+function midPercentile(sorted: number[], v: number): number {
+    let lo = 0;
+    let hi = sorted.length;
+    while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (sorted[mid]! < v) lo = mid + 1;
+        else hi = mid;
+    }
+    const atOrBelow = (percentileOf(sorted, v) * sorted.length) / 100;
+    return (100 * (lo + atOrBelow)) / 2 / Math.max(1, sorted.length);
+}
+
+/**
+ * Spoke names for these columns. Prefix groups share labels ("camp_i_pTM" and "rp_i_pTM"
+ * are both "i pTM"), so a label that repeats gets its group: "i pTM · Campanha".
+ */
+export function radarLabels(dataset: Dataset, keys: string[]): string[] {
+    const base = keys.map((k) => column(dataset, k)?.label ?? k);
+    return keys.map((k, i) => (base.filter((b) => b === base[i]).length > 1 ? `${base[i]} · ${column(dataset, k)?.group ?? k}` : base[i]!));
+}
+
+/**
+ * One design as a polygon: one spoke per metric, each on a 0–100 scale where outward is
+ * better (percentile among all designs, or position between the extremes), so metrics
+ * with different units and directions share one picture. The protocol means are drawn
+ * behind it; raw values sit in the spoke names and the tooltip.
+ */
+function buildRadar(spec: ChartSpec, ctx: ChartContext): BuiltChart {
+    const { dataset, theme: t } = ctx;
+    const s = ctx.fontScale;
+    const rowId = spec.rowId ?? ctx.selection.values().next().value;
+    const row = rowId ? dataset.rows.find((r) => r.id === rowId) : undefined;
+    if (!row) return { option: {}, empty: 'Clique num design (gráfico ou tabela) ou fixe um no menu à direita.' };
+    const groupKey = spec.group ?? dataset.groupKey ?? undefined;
+    const ownGroup = groupKey ? stringOf(row, groupKey) || '—' : '';
+    const palette = spec.palette ?? DEFAULT_CHART.palette;
+    const slotOf = new Map(groupRows(dataset.rows, groupKey, dataset).map((g) => [g.name, g.slot]));
+    const scale = spec.radarScale ?? 'percentile';
+    // Means of many groups turn into a tangle: past five, only the design's own by default.
+    const shownGroups = spec.radarGroups ?? (slotOf.size > 5 ? 'own' : 'all');
+
+    const keys = (spec.columns ?? []).filter((key) => column(dataset, key)?.kind === 'number');
+    const labels = radarLabels(dataset, keys);
+    const metrics = keys
+        .map((key, i) => {
+            const stats = metricStats(dataset, key, groupKey);
+            const inverted = spec.invert?.[key] ?? lowerIsBetter(key);
+            return { key, label: labels[i]!, stats, inverted, value: numberOf(row, key) };
+        })
+        .filter((m) => m.stats.sorted.length > 0);
+    if (metrics.length === 0) return { option: {}, empty: 'Escolha as métricas.' };
+    if (metrics.length < 3) return { option: {}, empty: 'Escolha pelo menos 3 métricas para formar o polígono.' };
+
+    type M = (typeof metrics)[number];
+    const norm = (m: M, v: number | null): number | null => {
+        if (v === null) return null;
+        const sorted = m.stats.sorted;
+        let x: number;
+        if (scale === 'minmax') {
+            const lo = sorted[0]!;
+            const hi = sorted[sorted.length - 1]!;
+            x = hi > lo ? (100 * (v - lo)) / (hi - lo) : 50;
+        } else x = midPercentile(sorted, v);
+        x = Math.max(0, Math.min(100, x));
+        return m.inverted ? 100 - x : x;
+    };
+
+    const designNorm = metrics.map((m) => norm(m, m.value));
+    const known = designNorm.filter((x): x is number => x !== null);
+    const overall = known.length ? known.reduce((a, b) => a + b, 0) / known.length : null;
+    const ownSlot = slotOf.get(ownGroup) ?? 0;
+    const ownColor = seriesColor(palette, ownSlot);
+    const unitName = scale === 'percentile' ? 'percentil' : 'mín–máx';
+
+    // Spoke names: metric (↓ when less is better), then the design's raw value and its score.
+    const byLabel = new Map(metrics.map((m, i) => [m.label, i]));
+    const nameOf = (i: number) => {
+        const m = metrics[i]!;
+        const v = designNorm[i] ?? null;
+        const raw = m.value === null ? '—' : fmt(m.value);
+        // A disambiguated label ("i pAE · Reprevisto") puts the group on its own line: narrower spokes.
+        const [name, group] = m.label.split(' · ');
+        return `{n|${name}${m.inverted ? ' ↓' : ''}}${group ? `\n{g|${group}}` : ''}\n{v|${raw}}  {p|${v === null ? 'sem valor' : scale === 'percentile' ? `p${Math.round(v)}` : Math.round(v)}}`;
+    };
+
+    const tip = (title: string, color: string, values: (number | null)[], raws: (number | null)[], note?: string) => {
+        const cell = (x: string, extra = '') => `<td style="padding:1px 0 1px 12px;text-align:right;font-family:${MONO}${extra}">${x}</td>`;
+        let html = `<div style="display:flex;align-items:center;gap:6px;font-weight:600;margin-bottom:5px"><span style="width:9px;height:9px;border-radius:3px;background:${color}"></span>${title}</div>`;
+        if (note) html += `<div style="color:${t.textMuted};margin:-3px 0 5px">${note}</div>`;
+        html += '<table style="border-collapse:collapse">';
+        metrics.forEach((m, i) => {
+            const v = values[i] ?? null;
+            const r = raws[i] ?? null;
+            const bar = v === null ? '' : `<span style="display:inline-block;width:${Math.round(v * 0.42)}px;height:5px;border-radius:3px;background:${color};opacity:.85"></span>`;
+            html += `<tr><td style="color:${t.textMuted};padding:1px 0">${m.label}${m.inverted ? ' ↓' : ''}</td>${cell(r === null ? '—' : fmt(r))}${cell(v === null ? '—' : String(Math.round(v)), `;color:${t.textMuted}`)}<td style="padding-left:8px;width:44px">${bar}</td></tr>`;
+        });
+        html += `</table><div style="color:${t.textMuted};margin-top:5px;font-size:${10 * s}px">escala: ${unitName} entre todos os designs · ↓ menor é melhor</div>`;
+        return html;
+    };
+
+    const groupEntries = [...slotOf].filter(([name]) => shownGroups === 'all' || (shownGroups === 'own' && name === ownGroup));
+    type Item = { name: string; value: number[]; tip: string; rowId?: string; [k: string]: unknown };
+    const series: Record<string, unknown>[] = [];
+    for (const [name, slot] of groupEntries) {
+        const own = name === ownGroup;
+        // Without protocols there is one mean, of everything: neutral, so the design keeps the colour.
+        const color = groupKey ? seriesColor(palette, slot) : t.textMuted;
+        const means = metrics.map((m) => m.stats.groups.get(name)?.mean ?? null);
+        const values = metrics.map((m, i) => norm(m, means[i] ?? null));
+        const label = groupKey ? `média ${name}` : 'média';
+        series.push({
+            type: 'radar',
+            name: label,
+            z: own ? 3 : 2,
+            symbol: 'circle',
+            symbolSize: (own ? 4 : 3) * s,
+            lineStyle: { color, width: (own ? 1.8 : 1.2) * s, type: own ? 'dashed' : 'solid', opacity: own ? 0.95 : 0.6 },
+            itemStyle: { color, borderColor: t.background, borderWidth: 1, opacity: own ? 1 : 0.7 },
+            areaStyle: own ? { color: alpha(color, 0.07) } : undefined,
+            emphasis: { focus: 'self', lineStyle: { width: 2.6 * s, opacity: 1 } },
+            data: [{ name: label, value: values.map((v) => v ?? 0), tip: tip(label, color, values, means, groupKey ? `${dataset.rows.filter((r) => stringOf(r, groupKey) === name).length} designs` : undefined) } satisfies Item],
+        });
+    }
+    series.push({
+        type: 'radar',
+        name: 'este design',
+        z: 5,
+        symbol: 'circle',
+        symbolSize: 7 * s,
+        lineStyle: { color: ownColor, width: 2.6 * s, shadowBlur: 10 * s, shadowColor: alpha(ownColor, 0.45) },
+        itemStyle: { color: ownColor, borderColor: t.background, borderWidth: 1.5 },
+        areaStyle: {
+            // Radial: densest at the rim, where the design reaches.
+            color: { type: 'radial', x: 0.5, y: 0.5, r: 0.5, colorStops: [{ offset: 0, color: alpha(ownColor, 0.12) }, { offset: 1, color: alpha(ownColor, 0.42) }] },
+        },
+        emphasis: { focus: 'self', lineStyle: { width: 3.2 * s } },
+        data: [
+            {
+                name: 'este design',
+                value: designNorm.map((v) => v ?? 0),
+                rowId: row.id,
+                tip: tip(shortName(row.id), ownColor, designNorm, metrics.map((m) => m.value), `${groupKey ? `${ownGroup} · ` : ''}nota média ${overall === null ? '—' : Math.round(overall)}/100`),
+            } satisfies Item,
+        ],
+    });
+
+    const legendOn = spec.showLegend !== false && !ctx.compact;
+    // Rings from the centre: 25, 50, 75, 100. The middle one (the median of all designs on
+    // the percentile scale) is drawn stronger as the reference.
+    const ring = alpha(t.axis, 0.55);
+    // Spoke names are not kept inside the cell by ECharts: long ones shrink the web instead.
+    const longest = Math.max(...metrics.flatMap((m) => m.label.split(' · ').map((x) => x.length + (m.inverted ? 2 : 0))));
+    const radius = Math.max(44, Math.min(ctx.compact ? 68 : 64, 64 - (longest - 9) * 1.4));
+    return {
+        empty: null,
+        option: {
+            title: titleBlock(
+                {
+                    ...spec,
+                    subtitle:
+                        spec.subtitle ||
+                        `${shortName(row.id)}${groupKey ? ` · ${ownGroup}` : ''} · nota média ${overall === null ? '—' : Math.round(overall)}/100 · ${unitName}, para fora = melhor`,
+                },
+                t,
+                s,
+                ctx.lettered,
+            ),
+            tooltip: { ...tooltipBase(t, s), trigger: 'item', formatter: (p: { data?: { tip?: string } }) => p.data?.tip ?? '' },
+            legend: { ...legend(t, s, legendOn, [...groupEntries.map(([n]) => (groupKey ? `média ${n}` : 'média')), 'este design']), top: undefined, bottom: 0, right: undefined, left: 'center', width: '96%' },
+            radar: {
+                // The subtitle is always there (design · score), so the web sits a little low.
+                center: ['50%', '53%'],
+                radius: `${radius}%`,
+                startAngle: 90,
+                shape: 'polygon',
+                splitNumber: 4,
+                indicator: metrics.map((m) => ({ name: m.label, min: 0, max: 100 })),
+                axisNameGap: 8 * s,
+                axisName: {
+                    formatter: (name?: string) => nameOf(byLabel.get(name ?? '') ?? 0),
+                    rich: {
+                        n: { ...textStyle(t, 10.5 * s), fontWeight: 600, lineHeight: 15 * s, align: 'center' },
+                        g: { ...textStyle(t, 9.5 * s, true), lineHeight: 13 * s, align: 'center' },
+                        v: { fontFamily: MONO, fontSize: 10 * s, color: t.text, lineHeight: 14 * s },
+                        p: { ...textStyle(t, 9.5 * s, true), lineHeight: 14 * s },
+                    },
+                },
+                axisLine: { lineStyle: { color: alpha(t.axis, 0.5), width: 1 } },
+                splitLine: { show: spec.showGrid !== false, lineStyle: { color: [ring, alpha(t.textMuted, 0.8), ring, alpha(t.axis, 0.95)], width: 1 } },
+                splitArea: { show: spec.showGrid !== false, areaStyle: { color: [alpha(t.text, 0.035), alpha(t.text, 0.012), alpha(t.text, 0.035), alpha(t.text, 0.012)] } },
+                axisLabel: { show: false },
+            },
+            series: series as EChartsOption['series'],
+            animationDuration: 520,
+            animationEasing: 'cubicOut',
+        } as unknown as EChartsOption,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Ranking
+// ---------------------------------------------------------------------------
+
+const METHOD_LABEL = { percentile: 'percentil', minmax: 'mín–máx', zscore: 'z-score' } as const;
+
+/**
+ * The best designs among those shown, as horizontal bars of their weighted score (0–100).
+ * Each bar is split by column: a segment's length is that column's scaled value times its
+ * weight share, so the bar says why a design ranks where it does.
+ */
+function buildRanking(spec: ChartSpec, ctx: ChartContext): BuiltChart {
+    const { dataset, theme: t } = ctx;
+    const s = ctx.fontScale;
+    if (!ctx.ranking) return { option: {}, empty: 'Escolha as colunas e os pesos no menu à direita.' };
+    const result = computeRanking(ctx.rows, ctx.ranking, dataset);
+    if (result.terms.length === 0) return { option: {}, empty: 'Escolha as colunas e os pesos no menu à direita.' };
+    const top = result.ranked.slice(0, Math.max(1, spec.limit ?? 25));
+    const palette = spec.palette ?? DEFAULT_CHART.palette;
+    const labels = radarLabels(
+        dataset,
+        result.terms.map((x) => x.key),
+    );
+    const dim = ctx.selection.size > 0;
+    const termName = (i: number) => `${labels[i]}${result.terms[i]!.inverted ? ' ↓' : ''} · ${Math.round(result.terms[i]!.share * 100)}%`;
+
+    const tip = (k: number) => {
+        const r = top[k]!;
+        const head = `<div style="font-weight:600;margin-bottom:2px">#${r.rank} · ${shortName(r.row.id)}${ctx.chosen?.has(r.row.id) ? ' ★' : ''}</div><div style="color:${t.textMuted};margin-bottom:${result.backboneKey ? 2 : 6}px">nota <b style="color:${t.text};font-family:${MONO}">${r.score.toFixed(1)}</b> / 100 · de ${result.ranked.length} designs</div>${result.backboneKey ? `<div style="color:${t.textMuted};margin-bottom:6px">backbone <span style="font-family:${MONO};color:${t.text}">${shortName(r.backbone || '—')}</span> · ${r.backboneRank}º dele (máx. ${result.perBackbone})</div>` : ''}`;
+        const cell = (x: string, extra = '') => `<td style="padding:1px 0 1px 12px;text-align:right;font-family:${MONO}${extra}">${x}</td>`;
+        let rows = `<tr style="color:${t.textMuted};font-size:${9.5 * s}px"><td></td>${cell('valor')}${cell('escala')}${cell('peso')}${cell('pontos')}</tr>`;
+        result.terms.forEach((term, i) => {
+            const v = numberOf(r.row, term.key);
+            const p = r.parts[i]!;
+            rows += `<tr><td style="padding:1px 0"><span style="display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:6px;background:${seriesColor(palette, i)}"></span>${labels[i]}${term.inverted ? ' ↓' : ''}</td>${cell(v === null ? '—' : fmt(v))}${cell(p.scaled === null ? '—' : String(Math.round(p.scaled)), `;color:${t.textMuted}`)}${cell(`${Math.round(term.share * 100)}%`, `;color:${t.textMuted}`)}${cell(p.contribution.toFixed(1))}</tr>`;
+        });
+        return `${head}<table style="border-collapse:collapse">${rows}</table><div style="color:${t.textMuted};margin-top:5px;font-size:${10 * s}px">escala ${METHOD_LABEL[ctx.ranking!.method]} entre os designs filtrados · ↓ menor é melhor</div>`;
+    };
+
+    const series: Record<string, unknown>[] = result.terms.map((_, i) => ({
+        type: 'bar',
+        name: termName(i),
+        stack: 'score',
+        barWidth: '62%',
+        itemStyle: { color: seriesColor(palette, i), borderColor: t.background, borderWidth: 0.5 },
+        emphasis: { focus: 'none' },
+        data: top.map((r, k) => {
+            const faded = dim && !ctx.selection.has(r.row.id) && ctx.hovered !== r.row.id;
+            return {
+                value: r.parts[i]!.contribution,
+                rowId: r.row.id,
+                k,
+                itemStyle: {
+                    // Light dimming: the ranking stays readable while one design is selected.
+                    opacity: faded ? 0.5 : 1,
+                    // Round only the outer end of the stack.
+                    borderRadius: i === result.terms.length - 1 ? [0, 4 * s, 4 * s, 0] : 0,
+                },
+            };
+        }),
+    }));
+    // The total at the end of each bar.
+    series.push({
+        type: 'bar',
+        name: '__total',
+        stack: 'score',
+        silent: true,
+        itemStyle: { color: 'transparent' },
+        label: {
+            show: spec.showValues !== false,
+            position: 'insideLeft',
+            distance: 4 * s,
+            formatter: (p: { dataIndex: number }) => top[p.dataIndex]!.score.toFixed(1),
+            ...textStyle(t, 10 * s),
+            fontFamily: MONO,
+            fontWeight: 600,
+        },
+        data: top.map(() => 0.0001),
+        tooltip: { show: false },
+        // In a short cell the bars get thin: drop the scores that would collide.
+        labelLayout: { hideOverlap: true },
+    });
+
+    const rankWidth = String(top[top.length - 1]!.rank).length;
+    const categories = top.map((r) => `${String(r.rank).padStart(rankWidth, ' ')}  ${shortName(r.row.id)}${ctx.chosen?.has(r.row.id) ? ' ★' : ''}`);
+    const legendOn = spec.showLegend !== false && !ctx.compact;
+    return {
+        empty: null,
+        option: {
+            title: titleBlock(
+                {
+                    ...spec,
+                    // Ranked = passed the filters minus those over their backbone's limit.
+                    subtitle:
+                        spec.subtitle ||
+                        (result.backboneKey
+                            ? `Top ${top.length} de ${result.ranked.length} · ${ctx.rows.length} filtrados, ${result.excluded.length} fora (máx. ${result.perBackbone}/backbone)`
+                            : `Top ${top.length} de ${result.ranked.length} filtrados · nota 0–100 (${METHOD_LABEL[ctx.ranking.method]})`),
+                },
+                t,
+                s,
+                ctx.lettered,
+            ),
+            tooltip: { ...tooltipBase(t, s), trigger: 'item', formatter: (p: { data?: { k?: number } }) => (p.data?.k === undefined ? '' : tip(p.data.k)) },
+            legend: { ...legend(t, s, legendOn, result.terms.map((_, i) => termName(i))), top: undefined, bottom: 0, right: undefined, left: 'center', width: '96%' },
+            grid: { ...gridFor({ ...spec, subtitle: 'x', showLegend: false }, s, { right: 40 * s, top: 14 }), bottom: legendOn ? 34 * s : 8 },
+            xAxis: { type: 'value', min: 0, max: 100, ...axis(t, s, undefined, { grid: spec.showGrid !== false }), splitNumber: 4 },
+            yAxis: {
+                type: 'category',
+                inverse: true,
+                data: categories,
+                ...axis(t, s, undefined, { grid: false, category: true }),
+                axisLabel: {
+                    ...textStyle(t, 10 * s),
+                    fontFamily: MONO,
+                    margin: 8 * s,
+                    // Selected designs stand out in the axis too.
+                    formatter: (v: string, i: number) => (ctx.selection.has(top[i]?.row.id ?? '') ? `{sel|${v}}` : v),
+                    rich: { sel: { fontFamily: MONO, fontSize: 10 * s, color: t.text, fontWeight: 700 } },
+                },
+            },
+            series: series as EChartsOption['series'],
+            animationDuration: 380,
+        } as unknown as EChartsOption,
+    };
+}
+
 export function specReady(spec: ChartSpec): boolean {
     const info = CHART_TYPES[spec.type];
     return info.required.every((r) => (r === 'columns' ? (spec.columns?.length ?? 0) > 0 : r === 'gates' ? (spec.gates?.length ?? 0) > 0 : Boolean(spec[r])));
@@ -1647,6 +1984,10 @@ export function buildChart(spec: ChartSpec, ctx: ChartContext): BuiltChart {
             return buildFunnel(spec, ctx);
         case 'profile':
             return buildProfile(spec, ctx);
+        case 'radar':
+            return buildRadar(spec, ctx);
+        case 'ranking':
+            return buildRanking(spec, ctx);
     }
 }
 

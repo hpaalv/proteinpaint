@@ -2,7 +2,7 @@ import { useState } from 'react';
 import * as E from '@/engine';
 import { run, setPanels, setSequenceMode, toast, toggleAllPanels, useApp, viewer, type PointerTool, type SequenceMode, type Workspace } from '@/store/app';
 import { fetchId, openFiles, openFolder, setTool } from '@/store/actions';
-import { currentDesign, groupView, openChosenPanel, openDatasetFolder, openDesignPanel, setGroupView, toggleChosen, useData } from '@/store/data';
+import { currentDesign, groupView, openChosenPanel, openDatasetFolder, openDesignPanel, openRankingPanel, setGroupView, toggleChosen, useData } from '@/store/data';
 import { column } from '@/dataset/types';
 import { seriesColor } from '@/panels/theme';
 import { DEFAULT_CHART } from '@/panels/types';
@@ -45,6 +45,11 @@ function DataTopBarExtras() {
             {selection.size === 1 && (
                 <Button icon="layers" onClick={() => openDesignPanel([...selection][0]!)} title="Painel do design: a estrutura dele e o perfil das métricas contra os protocolos">
                     Design
+                </Button>
+            )}
+            {dataset && (
+                <Button icon="chart" onClick={openRankingPanel} title="Ranquear os designs que passam nos filtros por uma nota ponderada das colunas que você escolher">
+                    Ranquear
                 </Button>
             )}
             <ChosenControls />

@@ -172,10 +172,26 @@ export function renameChain(viewer: Viewer, id: StructureId, chain: string, alia
 
 /** Overrides the heuristic role of a chain; the role scheme and interface defaults follow it. */
 export async function setChainRole(viewer: Viewer, id: StructureId, chain: string, role: ChainRole): Promise<Result<true>> {
+    return setChainRoles(viewer, id, { [chain]: role });
+}
+
+/**
+ * Overrides the roles of several chains at once. One call, because the refresh below
+ * notifies the UI: a caller that assigns a binder and its target in two calls can be
+ * re-rendered and restarted between them, applying only the first half of its decision.
+ */
+export async function setChainRoles(viewer: Viewer, id: StructureId, roles: Record<string, ChainRole>): Promise<Result<true>> {
     const entry = viewer.entry(id);
-    const c = entry?.info.chains.find((x) => x.authAsymId === chain);
-    if (!entry || !c) return err('Cadeia não encontrada.');
-    c.role = role;
+    if (!entry) return err('Estrutura não encontrada.');
+    let changed = false;
+    for (const [chain, role] of Object.entries(roles)) {
+        const c = entry.info.chains.find((x) => x.authAsymId === chain);
+        if (!c) return err('Cadeia não encontrada.');
+        if (c.role === role) continue;
+        c.role = role;
+        changed = true;
+    }
+    if (!changed) return ok(true);
     // Chain colours depend on roles under the role scheme and the mono-accent palette.
     const result = await refreshColors(viewer, id);
     viewer.notify();

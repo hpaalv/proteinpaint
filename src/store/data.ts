@@ -8,13 +8,15 @@
  */
 
 import { create } from 'zustand';
-import type { Dataset, DatasetRow, Filter } from '@/dataset/types';
+import type { Column, Dataset, DatasetRow, Filter } from '@/dataset/types';
 import { applyFilters, essentialColumns } from '@/dataset/types';
-import { loadDataset } from '@/dataset/load';
+import { loadDataset, MAX_CATEGORIES } from '@/dataset/load';
 import { platform, type DatasetScan } from '@/platform/bridge';
-import { emptyPanel, findSlot, newId, type Cell, type CellContent, type ChartSpec, type Panel, type StructureCellSpec } from '@/panels/types';
+import { emptyPanel, findSlot, newId, RADAR_PREF_KEYS, type Cell, type CellContent, type ChartSpec, type Panel, type RadarPrefs, type StructureCellSpec } from '@/panels/types';
 import { DEFAULT_STRUCTURE_CELL } from '@/panels/types';
 import { toast, useApp } from './app';
+import { BACKBONE_3D_KEY, computeRanking, DEFAULT_RANKING, type RankingResult, type RankingSpec, type RankTerm } from '@/dataset/ranking';
+import type { BackboneResult } from '@/dataset/backbones';
 
 export interface DataState {
     dataset: Dataset | null;
@@ -59,6 +61,19 @@ export interface DataState {
     tableSort: { key: string; dir: 'asc' | 'desc' } | null;
     /** An export is rendering; the button shows a spinner. */
     exporting: boolean;
+    /** Progress of reading the structures to group the backbones (`detectBackbones`). */
+    backboneScan: { done: number; total: number } | null;
+    /**
+     * The radar of the design panels — metrics, directions, scale — as last edited in any
+     * of them. Every design panel shares it, and the next one opens with it; it goes in
+     * the session file and survives opening another folder (unknown metrics are skipped).
+     */
+    designRadar: RadarPrefs | null;
+    /**
+     * How the designs that pass the filters are ranked: columns, weights, directions.
+     * One per session (saved with it, undoable); columns the open table lacks are skipped.
+     */
+    ranking: RankingSpec;
 }
 
 export const useData = create<DataState>(() => ({
@@ -84,6 +99,9 @@ export const useData = create<DataState>(() => ({
     tableHeight: 240,
     tableSort: null,
     exporting: false,
+    backboneScan: null,
+    designRadar: null,
+    ranking: DEFAULT_RANKING,
 }));
 
 // ---------------------------------------------------------------------------
@@ -104,10 +122,15 @@ export function scopeRows(rows: DatasetRow[], state: DataState = useData.getStat
     return rows.filter((r) => chosen.has(r.id));
 }
 
+/** A chart pinned to one design: what makes a panel a design panel (radar now, profile in older sessions). */
+export function isDesignChart(chart: ChartSpec): boolean {
+    return (chart.type === 'radar' || chart.type === 'profile') && Boolean(chart.rowId);
+}
+
 /** The design the star in the top bar acts on: the one a design panel is about, else the single selected one. */
 export function currentDesign(s: DataState = useData.getState()): string | null {
     const panel = s.panels.find((p) => p.id === s.activePanelId);
-    for (const c of panel?.cells ?? []) if (c.content.kind === 'chart' && c.content.chart.type === 'profile' && c.content.chart.rowId) return c.content.chart.rowId;
+    for (const c of panel?.cells ?? []) if (c.content.kind === 'chart' && isDesignChart(c.content.chart)) return c.content.chart.rowId!;
     return s.selection.size === 1 ? s.selection.values().next().value! : null;
 }
 
@@ -524,24 +547,40 @@ export function addPanel(): void {
     useData.setState((s) => ({ panels: [...s.panels, panel], activePanelId: panel.id, activeCellId: null }));
 }
 
+/** The radar metrics a new design panel starts with: the session's choice, else the essential ones. */
+function designMetrics(dataset: NonNullable<DataState['dataset']>, prefs: RadarPrefs | null): string[] {
+    const numeric = new Set(dataset.columns.filter((c) => c.kind === 'number').map((c) => c.key));
+    const kept = (prefs?.columns ?? []).filter((k) => numeric.has(k));
+    if (kept.length >= 3) return kept;
+    return essentialColumns(dataset, 10)
+        .filter((c) => c.kind === 'number')
+        .map((c) => c.key);
+}
+
 /**
- * A panel for one design: its structure large, pinned to the design, beside its profile
- * against the protocols' means. The metrics start from the essential ones and are
- * changed in the chart's menu like any other chart.
+ * A panel for one design: its structure large, pinned to the design, beside a radar of
+ * its metrics against the protocols' means. The radar starts from the session's last
+ * choice (`designRadar`), so every design is read on the same spokes.
  */
 export function openDesignPanel(rowId: string): void {
-    const { dataset, panels } = useData.getState();
+    const { dataset, panels, designRadar } = useData.getState();
     const row = dataset?.rows.find((r) => r.id === rowId);
     if (!dataset || !row) return;
-    const existing = panels.find((p) => p.cells.some((c) => c.content.kind === 'chart' && c.content.chart.type === 'profile' && c.content.chart.rowId === rowId));
+    const existing = panels.find((p) => p.cells.some((c) => c.content.kind === 'chart' && isDesignChart(c.content.chart) && c.content.chart.rowId === rowId));
     if (existing) return selectPanel(existing.id);
     const panel = emptyPanel(row.id);
     panel.theme = activePanel()?.theme ?? 'dark';
     panel.cols = 2;
     panel.rows = 2;
-    const metrics = essentialColumns(dataset, 10)
-        .filter((c) => c.kind === 'number')
-        .map((c) => c.key);
+    const radar: ChartSpec = {
+        type: 'radar',
+        title: 'Perfil do design',
+        rowId,
+        group: dataset.groupKey ?? undefined,
+        showLegend: true,
+        ...designRadar,
+        columns: designMetrics(dataset, designRadar),
+    };
     panel.cells = [
         {
             id: newId('cell'),
@@ -554,14 +593,7 @@ export function openDesignPanel(rowId: string): void {
                 structure: { ...DEFAULT_STRUCTURE_CELL, title: '', source: row.structurePath ? { kind: 'row', rowId } : { kind: 'selected' }, look: panel.theme === 'dark' ? 'soft' : 'white-figure', interface: true },
             },
         },
-        {
-            id: newId('cell'),
-            x: 1,
-            y: 0,
-            w: 1,
-            h: 2,
-            content: { kind: 'chart', chart: { type: 'profile', title: 'Perfil do design', rowId, columns: metrics, group: dataset.groupKey ?? undefined, showLegend: true } as ChartSpec },
-        },
+        { id: newId('cell'), x: 1, y: 0, w: 1, h: 2, content: { kind: 'chart', chart: radar } },
     ];
     useData.setState((s) => ({ panels: [...s.panels, panel], activePanelId: panel.id, activeCellId: panel.cells[1]!.id }));
 }
@@ -637,7 +669,34 @@ export function updateCell(cellId: string, fn: (c: Cell) => Cell): void {
 
 /** Patches the chart spec of a cell — what every control in the inspector calls. */
 export function patchChart(cellId: string, patch: Partial<ChartSpec>): void {
+    if (shareDesignRadar(cellId, patch)) return;
     updateCell(cellId, (c) => (c.content.kind === 'chart' ? { ...c, content: { kind: 'chart', chart: { ...c.content.chart, ...patch } } } : c));
+}
+
+/**
+ * A radar choice made in a design panel becomes the session's: remembered for the next
+ * design panel and applied to the open ones, so every design is read on the same spokes.
+ * One state update, so a single Ctrl+Z takes back the edit everywhere. False when the
+ * cell is not a design radar (the caller patches it as any other chart).
+ */
+function shareDesignRadar(cellId: string, patch: Partial<ChartSpec>): boolean {
+    if (!RADAR_PREF_KEYS.some((k) => k in patch)) return false;
+    const s = useData.getState();
+    const edited = activePanel(s)?.cells.find((c) => c.id === cellId);
+    if (edited?.content.kind !== 'chart' || edited.content.chart.type !== 'radar' || !edited.content.chart.rowId) return false;
+    const chart = { ...edited.content.chart, ...patch };
+    const prefs = Object.fromEntries(RADAR_PREF_KEYS.map((k) => [k, chart[k]])) as RadarPrefs;
+    const isDesignRadar = (c: Cell) => c.content.kind === 'chart' && c.content.chart.type === 'radar' && Boolean(c.content.chart.rowId);
+    const sync = (c: Cell): Cell => (c.id === cellId ? { ...c, content: { kind: 'chart', chart } } : isDesignRadar(c) && c.content.kind === 'chart' ? { ...c, content: { kind: 'chart', chart: { ...c.content.chart, ...prefs } } } : c);
+    useData.setState({ designRadar: prefs, panels: s.panels.map((p) => (p.cells.some(isDesignRadar) ? { ...p, cells: p.cells.map(sync) } : p)) });
+    return true;
+}
+
+/** Back to the essential metrics with automatic directions, here and in every design panel. */
+export function resetDesignRadar(cellId: string): void {
+    const dataset = useData.getState().dataset;
+    if (!dataset) return;
+    patchChart(cellId, { columns: designMetrics(dataset, null), invert: undefined, radarScale: undefined, radarGroups: undefined });
 }
 
 export function patchStructure(cellId: string, patch: Partial<StructureCellSpec>): void {
@@ -698,4 +757,125 @@ export function selectCell(cellId: string | null): void {
 /** The data workspace needs its own chrome; the structure one keeps the viewport. */
 export function setWorkspace(workspace: 'structure' | 'data'): void {
     useApp.setState({ workspace });
+}
+
+// ---------------------------------------------------------------------------
+// Ranking
+// ---------------------------------------------------------------------------
+
+/** The ranking of the rows shown (filters and panel scope applied). */
+export function rankingOf(rows: DatasetRow[], state: DataState = useData.getState()): RankingResult | null {
+    const d = state.dataset;
+    if (!d) return null;
+    const result = computeRanking(rows, state.ranking, d);
+    return result.terms.length ? result : null;
+}
+
+/**
+ * Changes the ranking. A ranking panel's radar shows the same columns and directions,
+ * so it is kept in step here — in the same update, so one Ctrl+Z undoes both.
+ */
+export function setRanking(patch: Partial<RankingSpec>): void {
+    useData.setState((s) => {
+        const ranking = { ...s.ranking, ...patch };
+        const radar = { columns: ranking.terms.map((t) => t.key), invert: Object.fromEntries(ranking.terms.filter((t) => t.invert !== undefined).map((t) => [t.key, t.invert!])) };
+        const panels = s.panels.map((p) =>
+            p.ranking ? { ...p, cells: p.cells.map((c) => (c.content.kind === 'chart' && c.content.chart.type === 'radar' ? { ...c, content: { kind: 'chart' as const, chart: { ...c.content.chart, ...radar } } } : c)) } : p,
+        );
+        return { ranking, panels };
+    });
+}
+
+/**
+ * Adds the backbone grouping measured on the structure files as a column of the table,
+ * and makes the ranking limit use it. A column, not a field apart, so the charts and
+ * filters can separate the designs by backbone like any other category.
+ */
+export function applyBackbones(result: BackboneResult): void {
+    useData.setState((s) => {
+        const d = s.dataset;
+        if (!d) return {};
+        const rows = d.rows.map((r) => ({ ...r, values: { ...r.values, [BACKBONE_3D_KEY]: result.byId.get(r.id) ?? null } }));
+        const count = rows.filter((r) => r.values[BACKBONE_3D_KEY] !== null).length;
+        const col: Column = {
+            key: BACKBONE_3D_KEY,
+            label: 'backbone (3D)',
+            kind: 'category',
+            categories: result.groups.map((g) => g.label).slice(0, MAX_CATEGORIES),
+            count,
+            missing: rows.length ? 1 - count / rows.length : 1,
+            group: 'Geral',
+        };
+        const columns = [...d.columns.filter((c) => c.key !== BACKBONE_3D_KEY), col];
+        return { dataset: { ...d, columns, rows }, ranking: { ...s.ranking, backboneKey: BACKBONE_3D_KEY } };
+    });
+}
+
+export function addRankTerm(key: string): void {
+    const { terms } = useData.getState().ranking;
+    if (!terms.some((t) => t.key === key)) setRanking({ terms: [...terms, { key, weight: 1 }] });
+}
+
+export function patchRankTerm(key: string, patch: Partial<RankTerm>): void {
+    setRanking({ terms: useData.getState().ranking.terms.map((t) => (t.key === key ? { ...t, ...patch } : t)) });
+}
+
+export function removeRankTerm(key: string): void {
+    setRanking({ terms: useData.getState().ranking.terms.filter((t) => t.key !== key) });
+}
+
+/** Marks the first n of the ranking as chosen (added to those already chosen). */
+export function chooseTop(n: number): void {
+    const result = rankingOf(filteredRows());
+    if (!result) return;
+    const top = result.ranked.slice(0, n).map((r) => r.row.id);
+    useData.setState((s) => ({ chosen: [...s.chosen, ...top.filter((id) => !s.chosen.includes(id))] }));
+    toast(`${top.length} primeiros marcados como escolhidos.`, 'ok');
+}
+
+/**
+ * The ranking as a panel: the bars of the best designs on the left; on the right the
+ * structure of the design clicked and its radar on the ranking's columns. Opens with the
+ * first design selected; reopening returns to the existing panel.
+ */
+export function openRankingPanel(): void {
+    const { dataset, panels, ranking } = useData.getState();
+    if (!dataset) return;
+    const existing = panels.find((p) => p.ranking);
+    if (existing) {
+        useData.setState({ activePanelId: existing.id, activeCellId: existing.cells.find((c) => c.content.kind === 'chart' && c.content.chart.type === 'ranking')?.id ?? null });
+        return;
+    }
+    // Start from the essential metrics so the panel is never empty; the user edits from there.
+    const terms: RankTerm[] = ranking.terms.length
+        ? ranking.terms
+        : essentialColumns(dataset, 8)
+              .filter((c) => c.kind === 'number')
+              .slice(0, 5)
+              .map((c) => ({ key: c.key, weight: 1 }));
+    const panel = emptyPanel('Ranqueamento');
+    panel.ranking = true;
+    panel.theme = activePanel()?.theme ?? 'dark';
+    panel.cols = 2;
+    panel.rows = 2;
+    const look = panel.theme === 'dark' ? 'soft' : 'white-figure';
+    panel.cells = [
+        { id: newId('cell'), x: 0, y: 0, w: 1, h: 2, content: { kind: 'chart', chart: { type: 'ranking', title: 'Ranqueamento', limit: 25, showLegend: true } as ChartSpec } },
+        { id: newId('cell'), x: 1, y: 0, w: 1, h: 1, content: { kind: 'structure', structure: { ...DEFAULT_STRUCTURE_CELL, look, interface: true } } },
+        {
+            id: newId('cell'),
+            x: 1,
+            y: 1,
+            w: 1,
+            h: 1,
+            content: { kind: 'chart', chart: { type: 'radar', title: 'Perfil do selecionado', group: dataset.groupKey ?? undefined, showLegend: false, radarGroups: 'own' } as ChartSpec },
+        },
+    ];
+    useData.setState((s) => ({ panels: [...s.panels, panel], activePanelId: panel.id, activeCellId: panel.cells[0]!.id }));
+    setRanking({ terms });
+    const first = rankingOf(filteredRows())?.ranked[0]?.row.id;
+    if (first) {
+        setSelection([first]);
+        focusRow(first);
+    }
 }

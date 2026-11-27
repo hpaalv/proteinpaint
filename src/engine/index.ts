@@ -4,7 +4,7 @@
  */
 
 export { Viewer, DEFAULT_COLOR, enableEngineDebug } from './viewer';
-export { loadBytes, loadFromPdbId, loadFromUniProt, setModelIndex, renameStructure, renameChain, setChainRole, detectFormat } from './load';
+export { loadBytes, loadFromPdbId, loadFromUniProt, setModelIndex, renameStructure, renameChain, setChainRole, setChainRoles, detectFormat } from './load';
 export {
     applyDefaultPreset,
     clearPaint,

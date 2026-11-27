@@ -100,6 +100,12 @@ function AddMenu({ onClose }: { onClose: () => void }) {
             icon: 'chart',
             run: () => addChartCell({ type: 'profile', columns: dataset ? essentialColumns(dataset, 10).filter((c) => c.kind === 'number').map((c) => c.key) : [], group: dataset?.groupKey ?? undefined }),
         },
+        {
+            label: 'Aranha do design',
+            icon: 'chart',
+            run: () => addChartCell({ type: 'radar', columns: dataset ? essentialColumns(dataset, 10).filter((c) => c.kind === 'number').map((c) => c.key) : [], group: dataset?.groupKey ?? undefined }),
+        },
+        { label: 'Ranqueamento', icon: 'chart', run: () => addChartCell({ type: 'ranking', title: 'Ranqueamento', limit: 25 }) },
         { label: 'Estrutura 3D', icon: 'target', run: () => addStructureCell() },
         { label: 'Texto / legenda', icon: 'edit', run: () => addCell({ kind: 'text', text: { text: 'Legenda do painel.', size: 12, align: 'left', caption: true } }) },
     ];

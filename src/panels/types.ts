@@ -27,7 +27,9 @@ export type ChartType =
     | 'dumbbell'
     | 'parallel'
     | 'funnel'
-    | 'profile';
+    | 'profile'
+    | 'radar'
+    | 'ranking';
 
 export type Aggregate = 'mean' | 'median' | 'max' | 'min' | 'count' | 'sum';
 
@@ -120,6 +122,38 @@ export interface ChartSpec {
     showStats?: boolean;
     /** correlation: which coefficient. */
     method?: 'pearson' | 'spearman';
+
+    // Radar (design panel)
+    /**
+     * radar: per metric, true when a lower value is better (drawn outward when low). A
+     * missing key falls back to `lowerIsBetter`, so most metrics need no choice at all.
+     */
+    invert?: Record<string, boolean>;
+    /** radar: percentile among all designs (default) or position between min and max. */
+    radarScale?: 'percentile' | 'minmax';
+    /** radar: which protocol means are drawn behind the design. */
+    radarGroups?: 'all' | 'own' | 'none';
+}
+
+/** The radar choices that carry over from one design panel to the next in a session. */
+export type RadarPrefs = Pick<ChartSpec, 'columns' | 'invert' | 'radarScale' | 'radarGroups'>;
+export const RADAR_PREF_KEYS = ['columns', 'invert', 'radarScale', 'radarGroups'] as const satisfies readonly (keyof RadarPrefs)[];
+
+/**
+ * Metrics where less is better: errors (PAE, PDE, RMSD), energies (dG, ΔΔG, Rosetta
+ * scores and the `_E` interface terms), clashes and unsatisfied polar atoms (BUNS).
+ * A guess from the name; the radar menu overrides it.
+ */
+export function lowerIsBetter(key: string): boolean {
+    // Energies and errors are decided first, because the "higher is better" names below
+    // also occur inside them: `dG_dSASAx100` is an energy density, not an area. `pae`/`pde`
+    // need a word boundary so they do not swallow `ipsae`, where higher is better.
+    if (/^d?dG|_dG|dG_|delta_?g|energy|(^|_)pae|(^|_)pde|rmsd|clash|unsat|buns|sap/i.test(key)) return true;
+    // `_E` as a word is a Rosetta energy term: `hbond_E_int`, `hb_cross_E`, `hb_cross_E_per_hb`
+    // are energies (more negative is better), unlike the `n_hb_*` counts beside them.
+    if (/_E(_|$)/.test(key)) return true;
+    if (/plddt|ptm|sc_?value|shape_?comp|hbond|sasa|area|contacts?$|ipsae|pdockq|identity|retention|^ret_/i.test(key)) return false;
+    return /score/i.test(key);
 }
 
 export interface ChartTypeInfo {
@@ -235,6 +269,21 @@ export const CHART_TYPES: Record<ChartType, ChartTypeInfo> = {
         required: ['columns'],
         categorical: ['group'],
     },
+    radar: {
+        id: 'radar',
+        label: 'Aranha (radar)',
+        hint: 'Um design num polígono: um eixo por métrica, em percentil contra todos os designs (para fora = melhor), sobre as médias dos protocolos.',
+        encodings: ['columns', 'group'],
+        required: ['columns'],
+        categorical: ['group'],
+    },
+    ranking: {
+        id: 'ranking',
+        label: 'Ranqueamento',
+        hint: 'Os melhores designs entre os que passam nos filtros, pela nota ponderada das colunas escolhidas; cada barra mostra quanto cada coluna contribuiu.',
+        encodings: [],
+        required: [],
+    },
     funnel: {
         id: 'funnel',
         label: 'Funil',
@@ -331,6 +380,8 @@ export interface Panel {
     title: string;
     /** 'chosen': every chart, the table and the counts see only the chosen designs. */
     scope?: 'chosen';
+    /** The ranking panel: its radar follows the ranking's columns as they are edited. */
+    ranking?: boolean;
     subtitle: string;
     /** Grid size; cells are placed inside it. */
     cols: number;

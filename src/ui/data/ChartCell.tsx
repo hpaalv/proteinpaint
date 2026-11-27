@@ -29,6 +29,9 @@ export function ChartCell({ cellId, spec, theme, fontScale, fonts, compact, lett
     const dataset = useData((s) => s.dataset);
     const selection = useData((s) => s.selection);
     const hovered = useData((s) => s.hovered);
+    const ranking = useData((s) => s.ranking);
+    const chosenList = useData((s) => s.chosen);
+    const chosen = useMemo(() => new Set(chosenList), [chosenList]);
     const instance = useRef<ECharts | null>(null);
 
     const filtered = useFilteredRows();
@@ -43,9 +46,9 @@ export function ChartCell({ cellId, spec, theme, fontScale, fonts, compact, lett
 
     const built = useMemo(() => {
         if (!dataset) return { option: {}, empty: 'Abra uma pasta de análise.' };
-        const ctx: ChartContext = { dataset, rows, selection, hovered, theme: THEMES[theme], fontScale, fonts, compact, lettered, ownRange: own ? { min: own.min, max: own.max } : undefined };
+        const ctx: ChartContext = { dataset, rows, selection, hovered, theme: THEMES[theme], fontScale, fonts, compact, lettered, ownRange: own ? { min: own.min, max: own.max } : undefined, ranking, chosen };
         return buildChart(spec, ctx);
-    }, [dataset, rows, selection, hovered, spec, theme, fontScale, fonts, compact, lettered, own]);
+    }, [dataset, rows, selection, hovered, spec, theme, fontScale, fonts, compact, lettered, own, ranking, chosen]);
 
     // Series data holds the row ids; a brush gives back data indices per series.
     const events = useMemo(

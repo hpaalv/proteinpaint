@@ -109,6 +109,16 @@ async function main() {
         return { focused: S().focused, selected: S().selection.size, loaded: viewer ? viewer.infos().map((s) => s.name) : [], chains: viewer && viewer.infos()[0] ? viewer.infos()[0].chains.map((c) => c.authAsymId + ':' + c.role) : [] };`);
     await shot('02-selection-3d', 2500);
 
+    // The backbone of a design is read from its own structure, because pipelines ship the
+    // column empty (entrega_v2: every design "one backbone"); see docs/STATUS.md.
+    await step('backbones grouped from the structures', `${pre}
+        const { guessBackboneColumn } = window.__pp.ranking;
+        const before = guessBackboneColumn(S().dataset);
+        await dataActions.detectBackbones(); await wait(300);
+        const col = S().dataset.columns.find((c) => c.key === 'backbone_3d');
+        const rows = S().dataset.rows.filter((r) => r.structurePath);
+        return { before, groups: col ? col.categories.length : 0, labelled: rows.filter((r) => r.values.backbone_3d).length, of: rows.length, usedByRanking: S().ranking.backboneKey };`);
+
     await step('filter by range and category', `${pre}
         D.addFilter({ kind: 'range', key: 'rp_area', min: 1000, max: 2000 });
         D.addFilter({ kind: 'categories', key: 'arm', values: ['K', 'S'] });

@@ -1,9 +1,10 @@
 import { useState } from 'react';
 import * as E from '@/engine';
 import type { Column, ColumnKind, Dataset } from '@/dataset/types';
-import { CHART_TYPES, type ChartSpec, type ChartType, type Gate, type Panel, type StructureCellSpec } from '@/panels/types';
+import { column } from '@/dataset/types';
+import { CHART_TYPES, lowerIsBetter, type ChartSpec, type ChartType, type Gate, type Panel, type StructureCellSpec } from '@/panels/types';
 import { RAMPS, SERIES_PALETTES, THEMES, type RampId, type SeriesPaletteId, type ThemeId } from '@/panels/theme';
-import { gateLabel, POINTS_LIMIT, DEFAULT_FONTS } from '@/panels/charts';
+import { gateLabel, POINTS_LIMIT, DEFAULT_FONTS, radarLabels } from '@/panels/charts';
 import {
     addPanel,
     cellRowId,
@@ -15,6 +16,11 @@ import {
     patchText,
     removeCell,
     removePanel,
+    resetDesignRadar,
+    chooseTop,
+    patchRankTerm,
+    removeRankTerm,
+    setRanking,
     rowById,
     selectPanel,
     setCellPointer,
@@ -24,7 +30,9 @@ import {
 import { loadPaths } from '@/store/actions';
 import { setPanels, useApp } from '@/store/app';
 import { structureViewers } from './StructureCell';
-import { exportPanelImage, exportCellImage, exportTableCsv } from '@/store/dataActions';
+import { detectBackbones, exportPanelImage, exportCellImage, exportRankingCsv, exportTableCsv } from '@/store/dataActions';
+import { backboneColumn, DEFAULT_PER_BACKBONE, guessBackboneColumn, isInverted, type RankMethod } from '@/dataset/ranking';
+import { useRanking } from './hooks';
 import { Button, Field, IconButton, Section, Segmented, Select, Slider, TextInput, Toggle, cx } from '../components/Primitives';
 import { Icon } from '../components/Icon';
 import { useActiveCell, useActivePanel, useFilteredRows } from './hooks';
@@ -105,7 +113,7 @@ function MultiColumnSelect({ dataset, values, onChange, kinds, label }: { datase
 // Chart menus
 // ---------------------------------------------------------------------------
 
-const CHART_ORDER: ChartType[] = ['scatter', 'histogram', 'violin', 'box', 'bar', 'stacked', 'line', 'heatmap', 'correlation', 'dumbbell', 'parallel', 'funnel', 'profile'];
+const CHART_ORDER: ChartType[] = ['scatter', 'histogram', 'violin', 'box', 'bar', 'stacked', 'line', 'heatmap', 'correlation', 'dumbbell', 'parallel', 'funnel', 'profile', 'radar', 'ranking'];
 
 /** A tiny glyph per chart type — faster to recognise than a label alone. */
 function ChartGlyph({ type, className }: { type: ChartType; className?: string }) {
@@ -190,6 +198,17 @@ function ChartGlyph({ type, className }: { type: ChartType; className?: string }
                 <path d="M12 3v18" strokeDasharray="2 2" />
                 <path d="M4 6h16M4 12h16M4 18h16" opacity="0.35" />
                 <path d="M15 4.5l1.5 1.5-1.5 1.5-1.5-1.5zM7 10.5l1.5 1.5L7 13.5 5.5 12zM17 16.5l1.5 1.5-1.5 1.5-1.5-1.5z" />
+            </>
+        ),
+        ranking: (
+            <>
+                <path d="M4 6h15M4 12h11M4 18h7" strokeWidth="2.6" />
+            </>
+        ),
+        radar: (
+            <>
+                <path d="M12 3l8.5 6.2-3.3 10H6.8L3.5 9.2z" opacity="0.35" />
+                <path d="M12 7l5 3.6-2.4 6.1H9.2L7.4 10.4z" fill="currentColor" fillOpacity="0.25" />
             </>
         ),
     };
@@ -386,6 +405,278 @@ function ProfileDesignField({ cellId, spec }: { cellId: string; spec: ChartSpec 
     );
 }
 
+/**
+ * The radar's spokes, in drawing order (clockwise from the top): move, flip the direction
+ * ("less is better" draws a low value outward) or drop each one. In a design panel these
+ * choices are the session's: the next design opens with the same spokes.
+ */
+function RadarMetricsField({ dataset, cellId, spec }: { dataset: Dataset; cellId: string; spec: ChartSpec }) {
+    const keys = spec.columns ?? [];
+    const labels = radarLabels(dataset, keys);
+    const pinned = Boolean(spec.rowId);
+    const move = (i: number, d: -1 | 1) => {
+        const next = [...keys];
+        const j = i + d;
+        if (j < 0 || j >= next.length) return;
+        [next[i], next[j]] = [next[j]!, next[i]!];
+        patchChart(cellId, { columns: next });
+    };
+    return (
+        <>
+            <Field label={`Eixos do radar · ${keys.length}${keys.length < 3 ? ' (mínimo 3)' : ''}`}>
+                <div className="flex flex-col gap-0.5 rounded-md border border-stroke bg-bg-1 p-1">
+                    {keys.length === 0 && <p className="px-1.5 py-1 text-[11px] text-text-2">Nenhuma métrica: escolha abaixo.</p>}
+                    {keys.map((key, i) => {
+                        const col = dataset.columns.find((c) => c.key === key);
+                        const inverted = spec.invert?.[key] ?? lowerIsBetter(key);
+                        return (
+                            <div key={key} className="group flex h-6 items-center gap-1 rounded px-1 hover:bg-bg-3">
+                                <span className="tnum w-3.5 shrink-0 text-center text-[9.5px] text-text-2">{i + 1}</span>
+                                <span className={cx('min-w-0 flex-1 truncate text-[11.5px]', col ? 'text-text-0' : 'text-text-2 line-through')} title={col ? key : `${key} não existe nesta tabela`}>
+                                    {labels[i]}
+                                </span>
+                                <button
+                                    type="button"
+                                    onClick={() => patchChart(cellId, { invert: { ...spec.invert, [key]: !inverted } })}
+                                    title={inverted ? 'Menor é melhor: valores baixos ficam para fora. Clique para inverter.' : 'Maior é melhor: valores altos ficam para fora. Clique para inverter.'}
+                                    className={cx('h-5 shrink-0 rounded border px-1 text-[9.5px] transition-colors', inverted ? 'border-warn/50 text-warn' : 'border-stroke-2 text-text-2 hover:text-text-0')}
+                                >
+                                    {inverted ? '↓ menor' : '↑ maior'}
+                                </button>
+                                <IconButton icon="up" size={20} title="Subir" disabled={i === 0} onClick={() => move(i, -1)} />
+                                <IconButton icon="down" size={20} title="Descer" disabled={i === keys.length - 1} onClick={() => move(i, 1)} />
+                                <IconButton icon="close" size={20} title="Tirar do radar" onClick={() => patchChart(cellId, { columns: keys.filter((k) => k !== key) })} />
+                            </div>
+                        );
+                    })}
+                </div>
+            </Field>
+            <MultiColumnSelect dataset={dataset} label="Adicionar ou tirar métricas" values={keys} kinds={['number']} onChange={(columns) => patchChart(cellId, { columns })} />
+            <Field label="Escala de cada eixo">
+                <Segmented<'percentile' | 'minmax'>
+                    value={spec.radarScale ?? 'percentile'}
+                    onChange={(radarScale) => patchChart(cellId, { radarScale })}
+                    options={[
+                        { value: 'percentile', label: 'Percentil', title: 'Posição do design entre todos os designs (0–100); o anel do meio é a mediana' },
+                        { value: 'minmax', label: 'Mín–máx', title: 'Distância entre o pior e o melhor valor do conjunto' },
+                    ]}
+                />
+            </Field>
+            <Field label="Médias por trás do design">
+                <Segmented<'all' | 'own' | 'none'>
+                    value={spec.radarGroups ?? ((spec.group ?? dataset.groupKey) && (column(dataset, spec.group ?? dataset.groupKey ?? undefined)?.categories?.length ?? 0) > 5 ? 'own' : 'all')}
+                    onChange={(radarGroups) => patchChart(cellId, { radarGroups })}
+                    options={[
+                        { value: 'all', label: 'Todos', title: 'A média de cada protocolo' },
+                        { value: 'own', label: 'Só o dele', title: 'Só a média do protocolo do design' },
+                        { value: 'none', label: 'Nenhuma' },
+                    ]}
+                />
+            </Field>
+            {pinned && (
+                <div className="flex flex-col gap-1.5 rounded-md border border-accent/25 bg-accent/6 p-2">
+                    <p className="text-[10.5px] leading-snug text-text-1">
+                        <Icon name="pin" size={11} className="mr-1 inline text-accent" />
+                        Estas escolhas valem para todos os painéis de design desta sessão, abertos e próximos, e vão no arquivo da sessão.
+                    </p>
+                    <Button icon="reset" variant="ghost" onClick={() => resetDesignRadar(cellId)} title="Volta às métricas essenciais, com direções automáticas">
+                        Restaurar métricas padrão
+                    </Button>
+                </div>
+            )}
+        </>
+    );
+}
+
+/**
+ * The session's ranking: which columns count, how much each weighs and which way is
+ * better. Weights are relative (shown as their share of the score); the ranked designs
+ * are those passing the filters, scaled among themselves.
+ */
+/**
+ * At most N designs of one backbone in the ranking, so the top is not five sequences of
+ * the same scaffold. The column is guessed from the names and can be changed; 0 turns it off.
+ */
+function BackboneLimit({ dataset }: { dataset: Dataset }) {
+    const ranking = useData((s) => s.ranking);
+    const scan = useData((s) => s.backboneScan);
+    const result = useRanking();
+    const limit = ranking.perBackbone ?? DEFAULT_PER_BACKBONE;
+    const guessed = guessBackboneColumn(dataset);
+    const key = ranking.backboneKey === undefined ? guessed : ranking.backboneKey;
+    const active = backboneColumn(dataset, ranking);
+    const activeColumn = column(dataset, active);
+    // How many backbones the chosen column actually tells apart, and whether it is empty.
+    const groups = activeColumn ? new Set(dataset.rows.map((r) => String(r.values[activeColumn.key] ?? '')).filter(Boolean)).size : 0;
+    const withStructure = dataset.rows.filter((r) => r.structurePath).length;
+    const options = dataset.columns.filter((c) => (c.kind === 'category' || c.kind === 'text') && c.key !== dataset.idKey);
+    return (
+        <Field label="Limite por backbone">
+            <div className="flex items-center gap-1.5">
+                <span className="text-[11.5px] text-text-1">no máximo</span>
+                <input
+                    type="number"
+                    min={0}
+                    step={1}
+                    value={limit}
+                    title="Designs do mesmo backbone que podem entrar no ranking (0 = sem limite)"
+                    onChange={(e) => setRanking({ perBackbone: Math.max(0, Math.round(Number(e.target.value) || 0)) })}
+                    onKeyDown={(e) => e.stopPropagation()}
+                    className="tnum h-6 w-12 rounded border border-stroke-2 bg-bg-1 px-1.5 text-right text-[11.5px] outline-none focus:border-accent"
+                />
+                <span className="text-[11.5px] text-text-1">por backbone</span>
+            </div>
+            <Select
+                value={key ?? ''}
+                onChange={(v) => setRanking({ backboneKey: v === '' ? null : v })}
+                options={[
+                    { value: '', label: '— nenhuma coluna (sem limite) —' },
+                    ...options.map((c) => ({ value: c.key, label: `${c.label}${c.key === guessed ? ' (detectada)' : ''}${c.count === 0 ? ' — vazia' : ''}` })),
+                ]}
+            />
+            <Button
+                icon="layers"
+                loading={Boolean(scan)}
+                disabled={withStructure < 2}
+                title={
+                    withStructure < 2
+                        ? 'Os designs desta tabela não têm arquivos 3D.'
+                        : `Lê o Cα de ${withStructure} arquivos e agrupa os designs que se superpõem (RMSD < 2 Å)`
+                }
+                onClick={() => void detectBackbones()}
+            >
+                {scan ? `Lendo ${scan.done}/${scan.total}…` : 'Agrupar pela estrutura 3D'}
+            </Button>
+            <p className="text-[10.5px] leading-snug text-text-2">
+                {activeColumn && activeColumn.count === 0
+                    ? `A coluna "${activeColumn.label}" está vazia na tabela: ela não separa backbone nenhum. Agrupe pela estrutura 3D.`
+                    : !active
+                      ? limit <= 0
+                          ? 'Sem limite: 0 desliga.'
+                          : 'Nenhuma coluna da tabela identifica o backbone. Agrupe pela estrutura 3D ou escolha uma coluna.'
+                      : result
+                        ? `${groups} backbones nesta coluna. Do melhor para o pior, cada um entra até ${limit} vezes; ${result.excluded.length} design${result.excluded.length === 1 ? '' : 's'} ficaram de fora (aparecem no fim da tabela). A nota não muda.`
+                        : `${groups} backbones nesta coluna; cada um entra até ${limit} vezes.`}
+            </p>
+        </Field>
+    );
+}
+
+function RankingEditor({ dataset, cellId, spec }: { dataset: Dataset; cellId: string; spec: ChartSpec }) {
+    const ranking = useData((s) => s.ranking);
+    const shown = useFilteredRows().length;
+    const [topN, setTopN] = useState(10);
+    const keys = ranking.terms.map((t) => t.key);
+    const labels = radarLabels(dataset, keys);
+    const numeric = new Set(dataset.columns.filter((c) => c.kind === 'number').map((c) => c.key));
+    const total = ranking.terms.reduce((a, t) => a + (numeric.has(t.key) ? Math.max(0, t.weight) : 0), 0) || 1;
+    return (
+        <>
+            <Field label={`Colunas e pesos · ${keys.length}`}>
+                <div className="flex flex-col gap-0.5 rounded-md border border-stroke bg-bg-1 p-1">
+                    {keys.length === 0 && <p className="px-1.5 py-1 text-[11px] text-text-2">Nenhuma coluna: escolha abaixo.</p>}
+                    {ranking.terms.map((term, i) => {
+                        const known = numeric.has(term.key);
+                        const inverted = isInverted(term);
+                        const share = known ? Math.max(0, term.weight) / total : 0;
+                        return (
+                            <div key={term.key} className="flex flex-col gap-0.5 rounded px-1 py-0.5 hover:bg-bg-3">
+                                <div className="flex h-6 items-center gap-1">
+                                    <span className={cx('min-w-0 flex-1 truncate text-[11.5px]', known ? 'text-text-0' : 'text-text-2 line-through')} title={known ? term.key : `${term.key} não existe nesta tabela`}>
+                                        {labels[i]}
+                                    </span>
+                                    <button
+                                        type="button"
+                                        onClick={() => patchRankTerm(term.key, { invert: !inverted })}
+                                        title={inverted ? 'Menor é melhor. Clique para inverter.' : 'Maior é melhor. Clique para inverter.'}
+                                        className={cx('h-5 shrink-0 rounded border px-1 text-[9.5px] transition-colors', inverted ? 'border-warn/50 text-warn' : 'border-stroke-2 text-text-2 hover:text-text-0')}
+                                    >
+                                        {inverted ? '↓ menor' : '↑ maior'}
+                                    </button>
+                                    <input
+                                        type="number"
+                                        min={0}
+                                        step={0.5}
+                                        value={term.weight}
+                                        title="Peso (relativo)"
+                                        onChange={(e) => patchRankTerm(term.key, { weight: Math.max(0, Number(e.target.value) || 0) })}
+                                        onKeyDown={(e) => e.stopPropagation()}
+                                        className="tnum h-5 w-12 shrink-0 rounded border border-stroke-2 bg-bg-0 px-1 text-right text-[11px] outline-none focus:border-accent"
+                                    />
+                                    <IconButton icon="close" size={20} title="Tirar do ranqueamento" onClick={() => removeRankTerm(term.key)} />
+                                </div>
+                                <div className="flex items-center gap-1.5 pl-0.5">
+                                    <span className="h-1 flex-1 overflow-hidden rounded-full bg-stroke">
+                                        <span className="block h-full rounded-full bg-accent/80 transition-[width] duration-300" style={{ width: `${share * 100}%` }} />
+                                    </span>
+                                    <span className="tnum w-8 text-right text-[9.5px] text-text-2">{Math.round(share * 100)}%</span>
+                                </div>
+                            </div>
+                        );
+                    })}
+                </div>
+                {keys.length > 1 && (
+                    <button type="button" onClick={() => setRanking({ terms: ranking.terms.map((t) => ({ ...t, weight: 1 })) })} className="self-start text-[10.5px] text-text-2 hover:text-text-0">
+                        pesos iguais
+                    </button>
+                )}
+            </Field>
+            <MultiColumnSelect
+                dataset={dataset}
+                label="Adicionar ou tirar colunas"
+                values={keys}
+                kinds={['number']}
+                onChange={(next) => setRanking({ terms: next.map((k) => ranking.terms.find((t) => t.key === k) ?? { key: k, weight: 1 }) })}
+            />
+            <Field label="Escala de cada coluna">
+                <Segmented<RankMethod>
+                    value={ranking.method}
+                    onChange={(method) => setRanking({ method })}
+                    options={[
+                        { value: 'percentile', label: 'Percentil', title: 'Posição entre os designs filtrados (0–100): robusto a valores extremos' },
+                        { value: 'minmax', label: 'Mín–máx', title: 'Distância entre o pior e o melhor valor filtrado' },
+                        { value: 'zscore', label: 'z-score', title: 'Desvios-padrão da média (±3 vira 0–100)' },
+                    ]}
+                />
+            </Field>
+            <Field label="Valor ausente">
+                <Segmented<'worst' | 'skip'>
+                    value={ranking.missing}
+                    onChange={(missing) => setRanking({ missing })}
+                    options={[
+                        { value: 'worst', label: 'Conta como pior', title: 'Um design sem a coluna ganha 0 nela' },
+                        { value: 'skip', label: 'Ignora a coluna', title: 'A nota do design usa só as colunas que ele tem' },
+                    ]}
+                />
+            </Field>
+            <BackboneLimit dataset={dataset} />
+            <Slider label="Designs no gráfico" value={spec.limit ?? 25} min={5} max={100} step={1} defaultValue={25} onChange={(limit) => patchChart(cellId, { limit })} format={(v) => v.toFixed(0)} />
+            <p className="text-[10.5px] leading-snug text-text-2">
+                Entram os {shown} designs que passam nos filtros; a escala de cada coluna é calculada entre eles. As escolhas valem para a sessão inteira e vão no arquivo da sessão.
+            </p>
+            <Field label="Usar o ranqueamento">
+                <div className="flex items-center gap-1">
+                    <Button icon="star" disabled={keys.length === 0} onClick={() => chooseTop(topN)} title="Marca como escolhidos os primeiros do ranking (soma aos já escolhidos)">
+                        Escolher os
+                    </Button>
+                    <input
+                        type="number"
+                        min={1}
+                        value={topN}
+                        onChange={(e) => setTopN(Math.max(1, Math.round(Number(e.target.value) || 1)))}
+                        onKeyDown={(e) => e.stopPropagation()}
+                        className="tnum h-7 w-14 rounded border border-stroke-2 bg-bg-1 px-1.5 text-right text-[11.5px] outline-none focus:border-accent"
+                    />
+                    <span className="text-[11.5px] text-text-1">primeiros</span>
+                </div>
+                <Button icon="download" disabled={keys.length === 0} onClick={() => void exportRankingCsv()} title="Posição, nota e, por coluna, valor, escala e pontos; depois as demais colunas">
+                    Exportar ranking (.csv)
+                </Button>
+            </Field>
+        </>
+    );
+}
+
 function ChartMenus({ dataset, cellId, spec }: { dataset: Dataset; cellId: string; spec: ChartSpec }) {
     const info = CHART_TYPES[spec.type];
     const numericKinds: ColumnKind[] = ['number'];
@@ -413,13 +704,15 @@ function ChartMenus({ dataset, cellId, spec }: { dataset: Dataset; cellId: strin
                 )}
                 {has('y') && <ColumnSelect dataset={dataset} label={spec.type === 'bar' ? 'Valor (vazio = contagem)' : 'Eixo Y'} value={spec.y} kinds={numericKinds} allowEmpty={spec.type === 'bar'} onChange={(y) => patchChart(cellId, { y })} />}
                 {has('y2') && <ColumnSelect dataset={dataset} label="Segunda métrica" value={spec.y2} kinds={numericKinds} allowEmpty onChange={(y2) => patchChart(cellId, { y2 })} />}
-                {has('group') && <ColumnSelect dataset={dataset} label={spec.type === 'stacked' ? 'Empilhar por' : spec.type === 'profile' ? 'Comparar com as médias de' : 'Separar séries por'} value={spec.group} kinds={['category', 'text']} allowEmpty onChange={(group) => patchChart(cellId, { group })} />}
+                {has('group') && <ColumnSelect dataset={dataset} label={spec.type === 'stacked' ? 'Empilhar por' : spec.type === 'profile' || spec.type === 'radar' ? 'Comparar com as médias de' : 'Separar séries por'} value={spec.group} kinds={['category', 'text']} allowEmpty onChange={(group) => patchChart(cellId, { group })} />}
                 {has('color') && <ColumnSelect dataset={dataset} label="Cor por" value={spec.color} allowEmpty onChange={(color) => patchChart(cellId, { color })} />}
                 {has('size') && <ColumnSelect dataset={dataset} label="Tamanho por" value={spec.size} kinds={numericKinds} allowEmpty onChange={(size) => patchChart(cellId, { size })} />}
                 {has('rowKey') && <ColumnSelect dataset={dataset} label="Linhas (vazio = um design por linha)" value={spec.rowKey} kinds={['category', 'text']} allowEmpty onChange={(rowKey) => patchChart(cellId, { rowKey })} />}
-                {has('columns') && <MultiColumnSelect dataset={dataset} label="Métricas" values={spec.columns ?? []} kinds={numericKinds} onChange={(columns) => patchChart(cellId, { columns })} />}
+                {has('columns') && spec.type !== 'radar' && <MultiColumnSelect dataset={dataset} label="Métricas" values={spec.columns ?? []} kinds={numericKinds} onChange={(columns) => patchChart(cellId, { columns })} />}
                 {spec.type === 'funnel' && <GateEditor dataset={dataset} spec={spec} cellId={cellId} />}
-                {spec.type === 'profile' && <ProfileDesignField cellId={cellId} spec={spec} />}
+                {spec.type === 'ranking' && <RankingEditor dataset={dataset} cellId={cellId} spec={spec} />}
+                {spec.type === 'radar' && <RadarMetricsField dataset={dataset} cellId={cellId} spec={spec} />}
+                {(spec.type === 'profile' || spec.type === 'radar') && <ProfileDesignField cellId={cellId} spec={spec} />}
                 {(spec.type === 'violin' || spec.type === 'box') && (
                     <Field label="Pontos (um por design)">
                         <Segmented<'on' | 'off'>
@@ -458,7 +751,7 @@ function ChartMenus({ dataset, cellId, spec }: { dataset: Dataset; cellId: strin
                 <Field label="Subtítulo">
                     <TextInput value={spec.subtitle ?? ''} onChange={(subtitle) => patchChart(cellId, { subtitle })} placeholder="opcional" />
                 </Field>
-                {spec.type !== 'funnel' && spec.type !== 'correlation' && spec.type !== 'heatmap' && spec.type !== 'parallel' && spec.type !== 'profile' && (
+                {spec.type !== 'funnel' && spec.type !== 'correlation' && spec.type !== 'heatmap' && spec.type !== 'parallel' && spec.type !== 'profile' && spec.type !== 'radar' && spec.type !== 'ranking' && (
                     <>
                         <Field label="Nome do eixo X">
                             <TextInput value={spec.xLabel ?? ''} onChange={(xLabel) => patchChart(cellId, { xLabel })} placeholder="padrão: nome da coluna" />
@@ -510,6 +803,7 @@ function ChartMenus({ dataset, cellId, spec }: { dataset: Dataset; cellId: strin
                     {(spec.type === 'bar' || spec.type === 'stacked' || spec.type === 'heatmap' || spec.type === 'correlation') && (
                         <Toggle checked={spec.showValues ?? false} onChange={(showValues) => patchChart(cellId, { showValues })} label="Valores" />
                     )}
+                    {spec.type === 'ranking' && <Toggle checked={spec.showValues !== false} onChange={(showValues) => patchChart(cellId, { showValues })} label="Notas" />}
                     {spec.type === 'scatter' && <Toggle checked={spec.trend ?? false} onChange={(trend) => patchChart(cellId, { trend })} label="Tendência" />}
                     {(spec.type === 'scatter' || spec.type === 'correlation') && <Toggle checked={spec.showStats ?? false} onChange={(showStats) => patchChart(cellId, { showStats })} label="Correlação" />}
                     {(spec.type === 'violin' || spec.type === 'box') && (

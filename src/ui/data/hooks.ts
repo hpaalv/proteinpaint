@@ -11,7 +11,8 @@ import { useMemo } from 'react';
 import type { DatasetRow } from '@/dataset/types';
 import { applyFilters } from '@/dataset/types';
 import type { Cell, Panel } from '@/panels/types';
-import { useData } from '@/store/data';
+import { rankingOf, useData } from '@/store/data';
+import type { RankingResult } from '@/dataset/ranking';
 
 export function useFilteredRows(): DatasetRow[] {
     const dataset = useData((s) => s.dataset);
@@ -37,4 +38,12 @@ export function useActiveCell(): Cell | null {
     const panel = useActivePanel();
     const cellId = useData((s) => s.activeCellId);
     return useMemo(() => panel?.cells.find((c) => c.id === cellId) ?? null, [panel, cellId]);
+}
+
+/** The session's ranking over the rows shown, or null when it has no usable column. */
+export function useRanking(): RankingResult | null {
+    const rows = useFilteredRows();
+    const ranking = useData((s) => s.ranking);
+    const dataset = useData((s) => s.dataset);
+    return useMemo(() => (dataset ? rankingOf(rows, { ...useData.getState(), ranking, dataset }) : null), [rows, ranking, dataset]);
 }

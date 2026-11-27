@@ -93,6 +93,14 @@ export function sniffDelimiter(firstLine: string): string {
 // Column inference
 // ---------------------------------------------------------------------------
 
+/**
+ * How many values of a category column are listed (and so offered as filter chips).
+ * Well above the useful grouping columns — a backbone column holds one value per design
+ * family, 101 of them in the IRAK4 package — because the values left out become
+ * invisible to the filters. `applyBackbones` caps the derived grouping the same way.
+ */
+export const MAX_CATEGORIES = 256;
+
 const MISSING = new Set(['', 'na', 'nan', 'null', 'none', '-', '--', 'n/a']);
 
 const isMissing = (v: string) => MISSING.has(v.trim().toLowerCase());
@@ -134,8 +142,10 @@ function describe(key: string): { group: string; label: string; unit?: string } 
     const prefix = m?.[1] ?? '';
     const group = GROUP_LABELS[prefix] ?? (m ? prefix : 'Geral');
     const rest = m && GROUP_LABELS[prefix] ? m[2]! : key;
-    // The pipeline's oracle_ columns are AF2 initial-guess scores: shown under that name.
-    const label = /^oracle_/.test(key) ? key.replace(/^oracle_/, 'af2_ig_') : rest.replace(/_/g, ' ');
+    // The oracle_ columns are not renamed: which predictor produced them changes from one
+    // package to the next (ESMFold2, AF2 initial guess), it is recorded in `oracle_modelo`,
+    // and the scales differ with it — ESM's pLDDT is 0–1 where AF2's is 0–100.
+    const label = rest.replace(/_/g, ' ');
     const unit = /area/i.test(key) ? 'Å²' : /rmsd|dist/i.test(key) ? 'Å' : /angle/i.test(key) ? '°' : undefined;
     return { group, label, unit };
 }
@@ -160,7 +170,9 @@ function buildColumn(key: string, raw: string[]): Column {
     if (kind === 'category') {
         const counts = new Map<string, number>();
         for (const v of present) counts.set(v.trim(), (counts.get(v.trim()) ?? 0) + 1);
-        col.categories = [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 64).map(([v]) => v);
+        // Most frequent first, capped: a category missing from this list cannot be
+        // filtered on at all.
+        col.categories = [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, MAX_CATEGORIES).map(([v]) => v);
     }
     return col;
 }

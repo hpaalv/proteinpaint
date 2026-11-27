@@ -1,5 +1,166 @@
 # Estado do projeto
 
+## 2026-11-19 — Pacote do IRAK4: papéis das cadeias, direção das métricas e categorias cortadas
+
+**Pasta do usuário:** `~/Downloads/irak4/irak_final/results` — 399 binders de IRAK4, protocolo
+único `rfd3`, estruturas do ESMFold2 não relaxadas (`metadata_todos.csv` e `rfd3/metadata.csv` são
+idênticos byte a byte; 42 colunas, não as 40 que o README do pacote diz).
+
+**O carregador não tinha defeito nenhum:** a pasta abre com 399 linhas, 399 estruturas casadas,
+zero soltas, `design_id` como id e o README como notas. O casamento é por *stem* do nome do
+arquivo, então a coluna `estrutura` ser relativa ao diretório do protocolo não atrapalha, e um
+protocolo só (sem o caminho de grupos) é lido pelo caminho de tabela única. Quatro defeitos reais
+apareceram **depois** do carregamento:
+
+**1. Papéis das cadeias invertidos (o mais grave).** `assignRoles` (`src/engine/describe.ts`) não
+achando MHC chama **a cadeia mais curta de binder**. Neste pacote o binder tem 62–120 resíduos e o
+alvo 107, então nos 369 binders longos (dos 399) o papel saía trocado — e os papéis alimentam a
+análise de interface, o esquema de cor por papel e a superfície do alvo. A heurística não tem como
+saber, mas **a tabela sabe**: `n_binder`/`n_target`. `src/dataset/roles.ts` (novo) lê esses
+comprimentos e casa cada um com a cadeia de mesmo número de resíduos; `StructureCell` aplica isso
+antes do preset e das cores, que dependem do papel. Só age quando o casamento é exato e sem
+ambiguidade — contagem que discorda da tabela é motivo para deixar a heurística em paz, não para
+atropelá-la. Fora do modo Dados (abrir o PDB direto) a heurística continua valendo e continua
+dando `A:target, B:binder` nesse pacote: sem tabela não há evidência. **Pendência conhecida.**
+
+**2. Dois papéis em duas chamadas se perdiam pelo caminho.** A primeira versão da correção chamava
+`setChainRole` duas vezes (binder, depois alvo) e o resultado ficava `A:binder, B:binder`: cada
+chamada faz `refreshColors` + `viewer.notify()`, o re-render reinicia o carregamento da célula e a
+segunda metade da decisão morre. Daí `setChainRoles` (plural, `src/engine/load.ts`), que muda todos
+os papéis e **depois** refresca uma vez; `setChainRole` virou um invólucro de uma entrada.
+
+**3. `lowerIsBetter` errava a direção de 6 métricas** (`src/panels/types.ts`), o que inverte
+ranking e radar: `BUNS_interface` (ninguém pegava `buns`), `hbond_E_int`, `hb_cross_E`,
+`hb_cross_E_per_hb` (energias que o padrão `hbond` jogava para "maior é melhor"),
+`dG_dSASAx100` (densidade de energia que o padrão `sasa` lia como área) e `oracle_pde_interface`
+(faltava `pde` ao lado de `pae`). Energias e erros passaram a ser decididos **primeiro**; `pae`/`pde`
+pedem fronteira de palavra para não engolir `ipsae`, onde maior é melhor. Conferido coluna por
+coluna nos dois pacotes: 6 mudanças no IRAK4, **zero** no piloto pMHC.
+
+**4. Categorias cortadas em 64, em dois lugares.** `backbone` tem 101 valores e `mae` 181; o que
+não entra na lista `categories` **não aparece nos filtros** (`CategoryChips` só oferece essa lista).
+Pior no `backbone_3d`, que é a coluna que o ranking usa: `applyBackbones` cortava os 107 grupos
+medidos nas estruturas em 64. Agora o limite é um só, `MAX_CATEGORIES` (256) em `dataset/load.ts`,
+usado também por `applyBackbones`.
+
+**Rótulo que afirmava AlphaFold:** o oráculo aqui é o ESMFold2 (pLDDT em 0–1, não 0–100), mas
+`describe()` renomeava toda coluna `oracle_*` para `af2_ig_*` e o bloco de métricas as punha sob
+"AlphaFold initial guess". O rename saiu (o modelo está em `oracle_modelo` e muda de pacote para
+pacote) e as `oracle_*` ganharam bloco próprio, "Oráculo (predição)"; `^af2ig_` e os nomes crus
+(`pae_interaction`, `plddt_binder`…) seguem no bloco do AF2-IG.
+
+**Verificado** (janela real, RTX 5060, build de produção): modo Dados na pasta do IRAK4 **27/27**
+com os 12 tipos de gráfico desenhando sobre as colunas deste pacote, cadeias `A:binder, B:target`,
+funil 399→298→97→22→9, `backbone_3d` com 107 grupos, exportação do painel OK. Regressões:
+`selftest4` no piloto **27/27** (papéis pMHC intactos: `A:mhc, B:peptide, C:binder`), `selftest9`
+10/10, `selftest10` 14/14, `selftest` 11/11 numa estrutura do IRAK4. `npm run typecheck` limpo.
+
+**Armadilha para a próxima sessão:** `scripts/selftest4.cjs` respeita `PP_DATASET`, mas as
+asserções têm as colunas do piloto escritas no código (`arm`, `rp_area`, `sequence`), então
+apontá-lo para outro pacote dá 11 falsas falhas — `by('arm').kind` estoura em `undefined` e os
+gráficos pedem colunas que não existem. A rodada do IRAK4 foi feita com uma cópia do script
+adaptada às colunas deste pacote (em scratchpad, não versionada).
+
+
+## 2026-11-17 — Backbone medido na estrutura, não no nome nem numa coluna vazia
+
+**Sintoma** (pasta do usuário `nras/results_2/entrega_v2`, 505 designs em 3 protocolos): o app
+tratava todos os designs do rfd4 como **um backbone só**, o que a olho nu está errado.
+
+**Causa raiz:** a tabela do pipeline declara a coluna `backbone` e **nunca a preenche** (vazia nos
+três protocolos, assim como `braco`, `fold_cluster`, `parente_r1`). `guessBackboneColumn` só olhava
+o nome da coluna, então escolhia essa: todo design ficava com backbone `''`, o que em
+`computeRanking` quer dizer "sem backbone" — cada um virava o próprio grupo e o limite por backbone
+não limitava nada, enquanto o menu dizia "(detectada)" e o tooltip do ranking mostrava `backbone —`.
+
+**Por que não dá para ler o nome:** cada ferramenta nomeia de um jeito e o corte certo muda de
+pasta para pasta — `mat2_03`\_187_generated_… (rfd4), `na24_binder_31_model_3`\_3_af2pred_90_af2pred
+(rfd3), `HHH_hh_00067_1_5`\_64_af2pred (scaffold_guiding). Cortar no primeiro número, no último
+`af2pred` ou por prefixo comum acerta um e erra os outros dois.
+
+**Correção:**
+1. `guessBackboneColumn` só aceita coluna que **agrupa de verdade** (`groupsRows`: preenchida em
+   ≥ 50 % das linhas, mais de um valor e valores que se repetem). A coluna vazia é rejeitada e o
+   menu a mostra como "— vazia"; sem coluna utilizável o texto diz o que fazer em vez de fingir
+   que detectou.
+2. `src/dataset/backbones.ts` (novo, sem Mol*): lê o **Cα** dos arquivos da pasta (PDB e mmCIF),
+   escolhe a cadeia do design (a que muda de tamanho entre os designs; empate → a primeira do
+   arquivo), agrupa por superposição (RMSD por quatérnio, autovalor por iteração de potência numa
+   4×4; grupo = mesmo comprimento e RMSD < 2 Å) e nomeia cada grupo pelo maior prefixo de nome que
+   seus designs compartilham.
+3. `detectBackbones` (`store/dataActions.ts`, botão "Agrupar pela estrutura 3D" no menu de
+   ranqueamento) lê os arquivos em lotes de 24 (só as coordenadas ficam na memória), cria a coluna
+   `backbone_3d` ("backbone (3D)") na tabela e aponta o limite do ranking para ela. Sendo coluna,
+   serve também de cor, filtro e eixo em qualquer gráfico.
+
+**Conferido** na pasta do usuário, em janela real: 505 designs lidos e agrupados em **1,9 s** →
+**rfd4 6 backbones** (`mat2_03`, `mat2_64`, `mat2_37`, `mat2_59`, `mat2_06`, `mat2_75`), rfd3 29,
+scaffold_guiding 5, cadeia A, 40 no total. Bate exatamente com um agrupamento independente feito
+em Python/numpy sobre os mesmos arquivos (inclusive RMSD 14,50 Å entre `mat2_03` e `mat2_64`, que
+são do mesmo comprimento — 83 — mas dobramentos diferentes). Com o limite 5, nenhum backbone aparece
+mais de 5 vezes no topo (402 de 505 ficam de fora). `selftest4` passou a cobrir isso (27/27, agora
+também nos dados piloto: 8 backbones em 11 binders, cadeia escolhida C entre A:180/B:10/C:112).
+
+**De quebra:** `dataHistory` não zera mais o Ctrl+Z quando o objeto `dataset` é trocado pela mesma
+pasta e tabela (antes, acrescentar uma coluna apagava o histórico).
+
+## 2026-11-09 — Ranqueamento dos designs
+
+- **Cálculo** (`src/dataset/ranking.ts`, puro): cada coluna escolhida vira 0–100 com maior = melhor
+  (percentil de posto médio, mín–máx ou z-score limitado a ±3), invertida quando menor é melhor
+  (`lowerIsBetter`, trocável por coluna); nota = média ponderada (pesos relativos; peso 0 tira a coluna
+  da nota). Entram **só os designs que passam nos filtros** (e no escopo do painel), e a escala é
+  calculada entre eles: filtrar os fracos espalha os que sobram pela escala toda. Valor ausente: conta
+  como 0 (padrão) ou a coluna sai da média daquele design. Empates dividem a posição ("1, 2, 2, 4").
+- **Estado** (`DataState.ranking`): um por sessão, vai no `.ppsession` e no Ctrl+Z (`dataHistory`).
+  Colunas que a tabela aberta não tem ficam riscadas e fora da conta.
+- **Painel de ranqueamento** (botão "Ranquear" na barra de cima, `openRankingPanel`): gráfico `ranking`
+  (barras horizontais dos N primeiros, cada barra dividida pela contribuição de cada coluna, nota no fim,
+  tooltip com valor/escala/peso/pontos) + estrutura do selecionado + radar do selecionado nas colunas do
+  ranking (`Panel.ranking`; `setRanking` mantém o radar em sincronia na mesma atualização). Abre com o
+  1º selecionado. Começa pelas métricas essenciais quando não há ranking ainda.
+- **Menu** (`RankingEditor`): colunas com direção, peso e fatia da nota; "pesos iguais"; escala; valor
+  ausente; quantos no gráfico; "Escolher os N primeiros" (soma aos escolhidos); "Exportar ranking (.csv)"
+  (posição, nota, por coluna valor/`__escala`/`__pontos`, depois as demais colunas).
+- **Tabela de designs**: colunas "# · nota" e ordem pelo ranking quando nenhuma coluna está ordenada.
+- **Limite por backbone** (`perBackbone`, padrão 5; 0 desliga): do melhor para o pior, cada backbone entra
+  no máximo N vezes; os demais ficam fora do ranking (`RankingResult.excluded`, posição 0), sem mudar a
+  nota de ninguém (a escala continua a de todos os filtrados) e as posições são renumeradas. Coluna
+  detectada pelo nome (`guessBackboneColumn`: backbone, bb_id, scaffold, parent…) ou escolhida no menu;
+  design sem valor de backbone nunca é limitado. Os de fora não entram no gráfico, em "escolher os N" nem
+  no CSV; na tabela vão para o fim como "fora". Sessões antigas sem o campo usam 5.
+- Verificado: `scripts/selftest10.cjs` (novo) 14/14 (limite 5, 2 e 0 conferidos: em cada backbone ficam
+  exatamente os de maior nota; os "fora" no fim da tabela) — antes 12/12 — nota igual a um cálculo independente no teste
+  (diferença ~1e-14), só filtrados entram, pesos/direções mudam a ordem, radar acompanha, tabela, escolher
+  5, Ctrl+Z, sessão, tooltip. selftest9 10/10, selftest4 26/26.
+- Observação: avisos `WebGL … program not linked` aparecem às vezes na **primeira** execução após um
+  build, antes de qualquer passo do teste (inicialização do Mol*), e somem nas seguintes. Não investigado.
+
+## 2026-11-08 — Painel do design: gráfico de aranha (radar)
+
+- **Tipo novo `radar`** (`buildRadar` em `panels/charts.ts`): um eixo por métrica numa escala 0–100 em que
+  para fora = melhor — percentil entre todos os designs (padrão; percentil de posto médio, então inverter é
+  `100 − p`) ou mín–máx. Métricas em que menor é melhor (PAE, RMSD, dG, scores, clashes…) vêm de
+  `lowerIsBetter` (`panels/types.ts`, palpite pelo nome) e podem ser trocadas eixo a eixo (`spec.invert`).
+  Polígono do design com preenchimento radial na cor do protocolo; médias dos protocolos atrás (a do
+  próprio tracejada; sem protocolo, uma média neutra). Nome do eixo traz valor bruto e percentil; o
+  tooltip, a tabela inteira com barrinhas. Subtítulo com a "nota média" (média dos eixos).
+- **Painel do design** (`openDesignPanel`) abre com o radar no lugar do perfil em z-score (o perfil
+  continua como tipo de gráfico e nas sessões antigas; `isDesignChart` reconhece os dois).
+- **Escolha da sessão** (`DataState.designRadar`): métricas, ordem, direções, escala e médias editadas no
+  radar de um painel de design valem para todos os painéis de design abertos e para os próximos
+  (`shareDesignRadar`, numa atualização só, então um Ctrl+Z desfaz em todos). Vai no `.ppsession` e entra
+  no histórico de desfazer (`dataHistory`): sem isso o Ctrl+Z voltava os gráficos e o próximo painel
+  herdava a escolha desfeita. Radar fora de painel de design não mexe nela. "Restaurar métricas padrão"
+  volta às essenciais.
+- Rótulos repetidos entre grupos de prefixo (`camp_i_pTM`/`rp_i_pTM` = "i pTM") ganham o grupo
+  (`radarLabels`), numa segunda linha no gráfico. ECharts não contém os nomes dos eixos na célula: o raio
+  encolhe com o nome mais longo. Mais de 5 grupos: só a média do grupo do design, por padrão.
+- Verificado: `scripts/selftest9.cjs` (novo) 10/10 com GPU real — painel com radar, escolha herdada pelo
+  segundo design, sincronia + um Ctrl+Z, radar avulso não vaza, sessão ida e volta, tema claro, tooltip.
+  selftest4 26/26 (uma rodada teve avisos `program not linked` do WebGL; não se repetiram em duas outras,
+  nem na `main`).
+
 ## 2026-10-30 — Escolhidos, pacote .tar.gz, sessões, filtros em blocos
 
 - **Escolhidos** (`chosen` no store, entra no Ctrl+Z): estrela na barra de cima (age sobre o design do

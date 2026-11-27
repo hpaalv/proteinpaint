@@ -12,7 +12,8 @@ import { create } from 'zustand';
 import { toast } from './app';
 import { useData, type DataState } from './data';
 
-type Doc = Pick<DataState, 'panels' | 'filters' | 'chosen' | 'activePanelId' | 'activeCellId'>;
+// designRadar rides along: undoing a radar edit must also undo what the next design panel inherits.
+type Doc = Pick<DataState, 'panels' | 'filters' | 'chosen' | 'activePanelId' | 'activeCellId' | 'designRadar' | 'ranking'>;
 
 interface DataHistoryState {
     past: Doc[];
@@ -25,19 +26,21 @@ const COALESCE_MS = 600;
 
 export const useDataHistory = create<DataHistoryState>(() => ({ past: [], future: [] }));
 
-const docOf = (s: DataState): Doc => ({ panels: s.panels, filters: s.filters, chosen: s.chosen, activePanelId: s.activePanelId, activeCellId: s.activeCellId });
+const docOf = (s: DataState): Doc => ({ panels: s.panels, filters: s.filters, chosen: s.chosen, activePanelId: s.activePanelId, activeCellId: s.activeCellId, designRadar: s.designRadar, ranking: s.ranking });
 
 let applying = false;
 let lastRecord = 0;
 
 useData.subscribe((state, prev) => {
     if (applying) return;
-    // A new dataset is a new document: undo across it would mix two folders.
-    if (state.dataset !== prev.dataset) {
+    // A new dataset is a new document: undo across it would mix two folders. Another
+    // object for the same folder and table is the same document with a column added
+    // (the backbones read from the structures), and keeps its history.
+    if (state.dataset?.folder !== prev.dataset?.folder || state.dataset?.tablePath !== prev.dataset?.tablePath) {
         useDataHistory.setState({ past: [], future: [] });
         return;
     }
-    if (state.panels === prev.panels && state.filters === prev.filters && state.chosen === prev.chosen) return;
+    if (state.panels === prev.panels && state.filters === prev.filters && state.chosen === prev.chosen && state.ranking === prev.ranking) return;
     const now = performance.now();
     const burst = now - lastRecord < COALESCE_MS;
     lastRecord = now;

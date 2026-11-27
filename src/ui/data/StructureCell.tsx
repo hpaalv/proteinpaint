@@ -3,6 +3,7 @@ import * as E from '@/engine';
 import { platform, asBytes } from '@/platform/bridge';
 import type { StructureCellSpec } from '@/panels/types';
 import { THEMES, type ThemeId } from '@/panels/theme';
+import { rolesFromLengths, statedLengths } from '@/dataset/roles';
 import { cellRowId, rowById, useData } from '@/store/data';
 import { Icon } from '../components/Icon';
 import { Spinner } from '../components/Primitives';
@@ -15,6 +16,21 @@ import { Spinner } from '../components/Primitives';
 
 /** Viewers by cell id, so the panel export can render each 3D cell at figure size. */
 export const structureViewers = new Map<string, E.Viewer>();
+
+/**
+ * Sets the binder and target chains from the lengths the table states for this row.
+ * Silent when the table says nothing or the counts disagree — the engine's guess stands.
+ */
+async function applyStatedRoles(viewer: E.Viewer, info: E.StructureInfo, rowId: string | null): Promise<void> {
+    const dataset = useData.getState().dataset;
+    const row = rowById(rowId);
+    if (!dataset || !row) return;
+    const stated = statedLengths(dataset, row);
+    if (!stated) return;
+    const roles = rolesFromLengths(info.chains, stated);
+    if (!roles) return;
+    await E.setChainRoles(viewer, info.id, { [roles.binder]: 'binder', [roles.target]: 'target' });
+}
 
 function backgroundOf(theme: ThemeId): number {
     const hex = THEMES[theme].background.replace('#', '');
@@ -115,6 +131,10 @@ export function StructureCell({ cellId, spec, theme }: { cellId: string; spec: S
                 if (token !== loadToken.current) return;
                 if (!r.ok) continue;
                 loaded++;
+                // Before the preset and the colours, which both read the chain roles: the
+                // table's own binder/target lengths outrank the engine's length heuristic.
+                await applyStatedRoles(viewer, r.value, rowId);
+                if (token !== loadToken.current) return;
                 await E.applyDefaultPreset(viewer, r.value.id);
                 if (spec.colorBy !== 'chain') await E.setColorSettings(viewer, r.value.id, { scheme: spec.colorBy === 'plddt' ? 'plddt' : spec.colorBy === 'uniform' ? 'uniform' : spec.colorBy });
                 if (spec.surface) {

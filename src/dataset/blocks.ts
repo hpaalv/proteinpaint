@@ -27,8 +27,16 @@ export const BLOCKS: BlockDef[] = [
     {
         id: 'af2ig',
         label: 'AlphaFold initial guess',
-        match: /^af2ig_|^oracle_|^(pae_interaction|pae_binder|pae_target|plddt_binder|plddt_target|plddt_total|binder_aligned_rmsd|target_aligned_rmsd)$/i,
+        match: /^af2ig_|^(pae_interaction|pae_binder|pae_target|plddt_binder|plddt_target|plddt_total|binder_aligned_rmsd|target_aligned_rmsd)$/i,
         principal: [/iptm/i, /pae_interaction|pae_interface/i, /plddt_binder/i, /binder_aligned_rmsd|rmsd_binder/i],
+    },
+    {
+        // Separate from the block above: the oracle_ columns are whichever predictor scored
+        // the designs (`oracle_modelo` says which), so the block must not name AlphaFold.
+        id: 'oraculo',
+        label: 'Oráculo (predição)',
+        match: /^oracle_/i,
+        principal: [/iptm/i, /pae_interface|pae_interaction/i, /plddt_binder/i, /rmsd/i],
     },
     {
         id: 'bindcraft',

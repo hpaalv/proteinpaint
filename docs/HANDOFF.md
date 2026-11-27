@@ -116,6 +116,8 @@ node_modules/electron/dist/electron scripts/selftestN.cjs <pasta-de-saída>
 | `selftest6.cjs` | Interface: átomos das ligações, razões, protocolo Rosetta, cache | ~5 min |
 | `selftest7.cjs` | Comparação: superpor por cadeia, medir outra, restaurar | ~1 min |
 | `selftest8.cjs` | Lote 7: fechar, ↑/↓, hidrogênios, Explorar, SS da interface, clique no gráfico | ~1 min |
+| `selftest9.cjs` | Radar do painel do design: métricas da sessão, sincronia, desfazer, sessão | ~1 min |
+| `selftest10.cjs` | Ranqueamento: nota conferida, filtros, limite por backbone, pesos, tabela, escolher N, desfazer, sessão | ~1 min |
 
 Os `.cjs` leem o `dist/`, então **rebuilde antes de rodar**. Os hooks de teste ficam em
 `src/main.tsx`, sob `window.__pp` (só com `?selftest=1`).

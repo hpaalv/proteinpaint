@@ -7,13 +7,14 @@
 
 import { platform, type ArchiveSpec } from '@/platform/bridge';
 import { parseDelimited, sniffDelimiter } from '@/dataset/load';
+import { caTrace, groupBackbones, type TracedDesign } from '@/dataset/backbones';
 import { cellLetter } from '@/panels/types';
 import { panelCsv, renderChartCell, renderPanel, type PanelExportOptions } from '@/panels/export';
 import { THEMES } from '@/panels/theme';
 import { chartInstances } from '@/ui/data/ChartCell';
 import { structureViewers } from '@/ui/data/StructureCell';
 import { toast } from './app';
-import { activePanel, filteredRows, openChosenPanel, useData } from './data';
+import { activePanel, applyBackbones, filteredRows, openChosenPanel, rankingOf, useData } from './data';
 
 const slug = (s: string) => s.normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_|_$/g, '').toLowerCase() || 'painel';
 
@@ -57,6 +58,52 @@ export async function exportCellImage(cellId: string, options: { widthMm: number
     }
 }
 
+/**
+ * Groups the designs by backbone from their own structure files: reads the Cα of each
+ * one and clusters the design chain by superposition (src/dataset/backbones.ts). Run on
+ * demand — a folder of 500 designs is hundreds of MB — and the result becomes a column.
+ *
+ * Files are read in batches so the awaits let the progress paint and a huge folder never
+ * holds every file in memory at once: only the Cα coordinates are kept.
+ */
+export async function detectBackbones(threshold = 2): Promise<void> {
+    const dataset = useData.getState().dataset;
+    if (!dataset) return;
+    const rows = dataset.rows.filter((r) => r.structurePath);
+    if (rows.length < 2) return toast('Os designs desta tabela não têm arquivos 3D para comparar.', 'error');
+    const BATCH = 24;
+    useData.setState({ backboneScan: { done: 0, total: rows.length } });
+    try {
+        const designs: TracedDesign[] = [];
+        const failed: string[] = [];
+        for (let i = 0; i < rows.length; i += BATCH) {
+            const slice = rows.slice(i, i + BATCH);
+            const files = await platform.readFiles(slice.map((r) => r.structurePath!));
+            files.forEach((f, k) => {
+                const id = slice[k]?.id;
+                if (!id) return;
+                if (f.ok && f.bytes) designs.push({ id, chains: caTrace(f.bytes, f.name) });
+                else failed.push(id);
+            });
+            useData.setState({ backboneScan: { done: Math.min(i + BATCH, rows.length), total: rows.length } });
+        }
+        const usable = designs.filter((d) => d.chains.length > 0);
+        if (usable.length < 2) return toast('Não consegui ler coordenadas dos arquivos 3D destes designs.', 'error');
+        const result = groupBackbones(usable, threshold);
+        applyBackbones(result);
+        const n = result.groups.length;
+        toast(
+            `${n} backbone${n === 1 ? '' : 's'} em ${usable.length} designs (cadeia ${result.chain || '—'}, RMSD < ${threshold} Å)${failed.length ? ` · ${failed.length} arquivo(s) ilegível(is)` : ''}.`,
+            'ok',
+            6000,
+        );
+    } catch (e) {
+        toast(e instanceof Error ? e.message : String(e), 'error');
+    } finally {
+        useData.setState({ backboneScan: null });
+    }
+}
+
 /** The rows as they are filtered right now, with every column of the table. */
 export async function exportTableCsv(): Promise<void> {
     const { dataset, selection } = useData.getState();
@@ -66,6 +113,28 @@ export async function exportTableCsv(): Promise<void> {
     const csv = panelCsv(headers, rows.map((r) => headers.map((h) => r.values[h] ?? '')));
     const saved = await platform.saveText(csv, `${slug(dataset.name)}_filtrado.csv`);
     if (saved.ok) toast(`${rows.length} linhas salvas${saved.path ? ` em ${saved.path}` : ''}.`, 'ok');
+}
+
+/**
+ * The ranking as a table: position, score, then for each ranked column its value, its
+ * 0–100 scale and its points in the score; the other columns of the input follow.
+ */
+export async function exportRankingCsv(): Promise<void> {
+    const { dataset } = useData.getState();
+    const result = rankingOf(filteredRows());
+    if (!dataset || !result) return;
+    const termKeys = result.terms.map((t) => t.key);
+    const rest = dataset.columns.map((c) => c.key).filter((k) => !termKeys.includes(k));
+    const headers = ['posicao', 'nota', ...result.terms.flatMap((t) => [t.key, `${t.key}__escala`, `${t.key}__pontos`]), ...rest];
+    const round = (v: number) => Math.round(v * 100) / 100;
+    const body = result.ranked.map((r) => [
+        r.rank,
+        round(r.score),
+        ...result.terms.flatMap((t, i) => [r.row.values[t.key] ?? '', r.parts[i]!.scaled === null ? '' : round(r.parts[i]!.scaled!), round(r.parts[i]!.contribution)]),
+        ...rest.map((k) => r.row.values[k] ?? ''),
+    ]);
+    const saved = await platform.saveText(panelCsv(headers, body), `${slug(dataset.name)}_ranking.csv`);
+    if (saved.ok) toast(`Ranking de ${body.length} designs salvo${saved.path ? ` em ${saved.path}` : ''}.`, 'ok');
 }
 
 // ---------------------------------------------------------------------------

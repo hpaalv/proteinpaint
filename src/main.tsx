@@ -8,8 +8,10 @@ import * as computeStore from '@/compute/store';
 import * as computeTypes from '@/compute/types';
 import * as data from '@/store/data';
 import * as history from '@/store/history';
+import * as dataHistory from '@/store/dataHistory';
 import * as protocol from '@/compute/protocol';
 import * as dataActions from '@/store/dataActions';
+import * as ranking from '@/dataset/ranking';
 import { restoreSessionJson, sessionJson } from '@/store/session';
 import { funnelSteps, specReady } from '@/panels/charts';
 import { renderPanel, renderChartCell } from '@/panels/export';
@@ -42,8 +44,10 @@ if (new URLSearchParams(location.search).has('selftest')) {
             computeTypes,
             data,
             history,
+            dataHistory,
             protocol,
             dataActions,
+            ranking,
             charts: chartInstances,
             viewers: structureViewers,
             chartsApi: { funnelSteps, specReady },
